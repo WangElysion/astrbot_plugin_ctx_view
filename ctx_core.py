@@ -5,10 +5,11 @@
 AstrBot 4.30 起会话改成事件溯源存储，旧的 conversations 表没了：
   conversations_v3     会话元数据（conversation_id / umo / title / updated_at）
   conversation_events  事件流（message.appended / context.rebased …）
-  provider_stats       每次请求的 token 明细（token_input_other / token_input_cached / token_output）
+  provider_stats       4.30.2 之前的每轮 token 明细（已废弃，仅剩历史数据）
+  chat_request_stats   4.30.2 起的每次上游请求明细（原生对话 + 插件侧调用）
 
 于是：
-  当前上下文 token = 该会话最新一条 provider_stats 的 未命中 + 命中
+  当前上下文 token = 该会话最新一条统计记录的 未命中 + 命中
   消息条数         = 最近一次 context.rebased 快照长度 + 之后新增的 message.appended
 """
 
@@ -113,10 +114,26 @@ def _parse_dt(value: object) -> datetime | None:
     return None
 
 
+def _has_ledger(con: sqlite3.Connection) -> bool:
+    """4.30.2 起才有 chat_request_stats；老库只有 provider_stats。"""
+    try:
+        row = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_request_stats'"
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def _store_is_local(con: sqlite3.Connection) -> bool:
     """AstrBot 的 created_at 存 UTC；万一某个版本改成存本地时间，用最新一条判断。"""
+    sources = ["SELECT created_at FROM provider_stats WHERE agent_type = 'internal'"]
+    if _has_ledger(con):
+        sources.append("SELECT created_at FROM chat_request_stats")
     try:
-        row = con.execute("SELECT MAX(created_at) FROM provider_stats").fetchone()
+        row = con.execute(
+            "SELECT MAX(created_at) FROM (" + " UNION ALL ".join(sources) + ")"
+        ).fetchone()
     except sqlite3.Error:
         return False
     latest = _parse_dt(row[0] if row else None)
@@ -262,28 +279,44 @@ FROM conversations_v3 c
 ORDER BY c.updated_at DESC
 """
 
+_LATEST_STATS_LEDGER_SQL = """
+    SELECT conversation_id AS cid, created_at,
+           token_input_other AS miss, token_input_cached AS hit,
+           token_output AS out, provider_model AS model
+    FROM chat_request_stats
+    WHERE conversation_id IS NOT NULL AND conversation_id <> ''
+    UNION ALL
+"""
+
 _LATEST_STATS_SQL = """
-SELECT s.conversation_id      AS cid,
-       s.created_at           AS created_at,
-       s.token_input_other    AS miss,
-       s.token_input_cached   AS hit,
-       s.token_output         AS out,
-       s.provider_model       AS model
-FROM provider_stats s
-JOIN (
-    SELECT conversation_id AS cid, MAX(id) AS mid
+WITH u AS (
+{ledger}
+    SELECT conversation_id AS cid, created_at,
+           token_input_other AS miss, token_input_cached AS hit,
+           token_output AS out, provider_model AS model
     FROM provider_stats
     WHERE conversation_id IS NOT NULL AND conversation_id <> ''
-    GROUP BY conversation_id
-) m ON m.mid = s.id
+      AND agent_type = 'internal'
+),
+ranked AS (
+    SELECT u.*, ROW_NUMBER() OVER (PARTITION BY cid ORDER BY created_at DESC) AS rn
+    FROM u
+)
+SELECT cid, created_at, miss, hit, out, model FROM ranked WHERE rn = 1
 """
+
+
+def _latest_stats_sql(con: sqlite3.Connection) -> str:
+    """每个会话最新一条请求记录；新旧两张表按时间合并后取。"""
+    ledger = _LATEST_STATS_LEDGER_SQL if _has_ledger(con) else ""
+    return _LATEST_STATS_SQL.format(ledger=ledger)
 
 
 def fetch_sessions(con: sqlite3.Connection, store_local: bool | None = None) -> list[Session]:
     if store_local is None:
         store_local = _store_is_local(con)
     latest: dict[str, Stat] = {}
-    for row in con.execute(_LATEST_STATS_SQL):
+    for row in con.execute(_latest_stats_sql(con)):
         latest[str(row["cid"])] = Stat(
             at=_local(_parse_dt(row["created_at"]), store_local),
             miss=int(row["miss"] or 0),
@@ -314,18 +347,37 @@ def fetch_recent(
 ) -> list[Stat]:
     if store_local is None:
         store_local = _store_is_local(con)
-    rows = con.execute(
-        "SELECT created_at, token_input_other, token_input_cached, token_output, provider_model "
-        "FROM provider_stats WHERE conversation_id = ? ORDER BY id DESC LIMIT ?",
-        (cid, max(1, int(limit))),
-    ).fetchall()
+    if _has_ledger(con):
+        sql = (
+            "SELECT created_at, miss, hit, out, model FROM ("
+            "  SELECT created_at, token_input_other AS miss, token_input_cached AS hit,"
+            "         token_output AS out, provider_model AS model"
+            "  FROM chat_request_stats WHERE conversation_id = ?"
+            "  UNION ALL"
+            "  SELECT created_at, token_input_other, token_input_cached, token_output,"
+            "         provider_model"
+            "  FROM provider_stats"
+            "  WHERE conversation_id = ? AND agent_type = 'internal'"
+            ") ORDER BY created_at DESC LIMIT ?"
+        )
+        params = (cid, cid, max(1, int(limit)))
+    else:
+        sql = (
+            "SELECT created_at, token_input_other AS miss, token_input_cached AS hit,"
+            "       token_output AS out, provider_model AS model"
+            "  FROM provider_stats"
+            " WHERE conversation_id = ? AND agent_type = 'internal'"
+            " ORDER BY created_at DESC LIMIT ?"
+        )
+        params = (cid, max(1, int(limit)))
+    rows = con.execute(sql, params).fetchall()
     return [
         Stat(
             at=_local(_parse_dt(row["created_at"]), store_local),
-            miss=int(row["token_input_other"] or 0),
-            hit=int(row["token_input_cached"] or 0),
-            out=int(row["token_output"] or 0),
-            model=str(row["provider_model"] or ""),
+            miss=int(row["miss"] or 0),
+            hit=int(row["hit"] or 0),
+            out=int(row["out"] or 0),
+            model=str(row["model"] or ""),
         )
         for row in rows
     ]

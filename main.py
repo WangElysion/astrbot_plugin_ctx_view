@@ -12,6 +12,8 @@ AstrBot 4.30 把会话改成事件溯源存储（conversations_v3 + conversation
 1.3.2 修单次请求的花费：表格每一行和「这一次」也按请求发生的时刻打折，
         之前只有汇总套了谷时折扣，逐条明细还是原价。
 1.3.3 版本号对齐发布：代码与 1.3.2 一致，用于插件市场按新版本重新拉取打包。
+1.3.4 适配 AstrBot 4.30.2：每次请求明细从 provider_stats 迁到 chat_request_stats，
+        读取时两张表按时间合并，历史账本和新请求都还在（页面不再停在升级前）。
 网页统计页可在官方口径 / 原价口径之间切换。
 """
 
@@ -32,7 +34,7 @@ except ImportError:  # pragma: no cover - 兜底，兼容个别加载方式
     import ctx_stats  # type: ignore[no-redef]
 
 PLUGIN_NAME = "astrbot_plugin_ctx_view"
-PLUGIN_VERSION = "1.3.3"
+PLUGIN_VERSION = "1.3.4"
 
 
 @register(

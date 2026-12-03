@@ -9,8 +9,8 @@
 - **面板界面**：侧栏「扩展功能 → 看上下文」，顶部是费用概览，下面分「会话 / 统计」两个标签。
 - **本地脚本**：`ctx_core.py` 与 `ctx_stats.py` 不依赖 AstrBot，可以直接 import。
 
-适配 AstrBot **4.30+** 的事件溯源存储（`conversation_events` + `provider_stats`），
-不需要额外依赖，纯标准库读 `data_v4.db`。
+适配 AstrBot **4.30+** 的事件溯源存储（`conversation_events` + `provider_stats`，
+4.30.2 起同时读新的 `chat_request_stats`），不需要额外依赖，纯标准库读 `data_v4.db`。
 
 ---
 
@@ -79,7 +79,8 @@
 
 ## 口径
 
-- **上下文 token** = 该会话最新一条 `provider_stats` 的 `token_input_other + token_input_cached`。
+- **上下文 token** = 该会话最新一条请求记录的 `token_input_other + token_input_cached`
+  （4.30.2 起新的在 `chat_request_stats`，之前的在 `provider_stats`，取时间上最新的那条）。
   这是模型上一次真正看到的量，比按字数估算准。
 - **消息条数** = 最近一次 `context.rebased` 快照的 `messages` 长度 + 之后新增的 `message.appended`。
   没有任何请求记录的会话（老群聊）按 payload 字符数估算：`字符数 // 2`，界面上标 `≈`。
@@ -95,7 +96,7 @@
   （默认 0.5，即五折）。峰时窗口、工作日、节假日/调休上班日都能在配置里改，见下表。
   网页统计页可随时切「原价口径」：不套折扣，当**上限估算**看，两个口径的差额就是谷时省下的。
 - 花费是**按 token 单价估算**，不包含平台赠送、余额抵扣或失败请求的特殊计费；
-  官方口径下与官方账单的差异只剩「provider_stats 少记的那部分请求」。
+  官方口径下与官方账单的差异只剩「统计表少记的那部分请求」。
 
 ## 安装
 
@@ -176,7 +177,7 @@ print(summary["today"]["cost"], summary["by_model"])
 
 - 只读 `data_v4.db`，数据库读不到时页面会提示 404，命令会提示找不到数据库。
 - 会话列表来自 `conversations_v3` 表；4.30 之前的老库结构不同，不支持。
-- 统计只覆盖 `provider_stats` 里有记录的请求；被中断且没写入 token 的请求只计入失败次数。
+- 统计只覆盖 `provider_stats` + `chat_request_stats` 里有记录的请求；被中断且没写入 token 的请求只计入失败次数。
 - 花费是估算值，以平台账单为准；DeepSeek 的峰谷价格若调整，请自行核对 `peak_windows`、`peak_weekdays` 与单价。
 
 ## 发布到插件市场

@@ -355,13 +355,36 @@ def _seconds(start: object, end: object) -> float:
     return value if 0 < value < 3600 else 0.0
 
 
+def _seconds_duration(value: object) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if 0 < value < 3600 else 0.0
+
+
 def load_requests(con: sqlite3.Connection) -> list[Request]:
     store_local = ctx_core._store_is_local(con)
-    rows = con.execute(
-        "SELECT created_at, token_input_other, token_input_cached, token_output, "
-        "       provider_model, umo, status, start_time, end_time, conversation_id "
-        "FROM provider_stats ORDER BY id"
-    ).fetchall()
+    if ctx_core._has_ledger(con):
+        # 4.30.2 起原生请求写 chat_request_stats（duration 直接是秒），
+        # provider_stats 只剩历史行；两边合起来才是完整账本。
+        sql = (
+            "SELECT created_at, token_input_other, token_input_cached, token_output,"
+            "       provider_model, umo, status, duration, conversation_id"
+            "  FROM chat_request_stats"
+            " UNION ALL"
+            " SELECT created_at, token_input_other, token_input_cached, token_output,"
+            "        provider_model, umo, status, end_time - start_time, conversation_id"
+            "   FROM provider_stats WHERE agent_type = 'internal'"
+            " ORDER BY created_at"
+        )
+        rows = con.execute(sql).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT created_at, token_input_other, token_input_cached, token_output,"
+            "       provider_model, umo, status, end_time - start_time, conversation_id"
+            "  FROM provider_stats WHERE agent_type = 'internal' ORDER BY created_at"
+        ).fetchall()
     return [
         Request(
             at=ctx_core._local(ctx_core._parse_dt(row[0]), store_local),
@@ -371,8 +394,8 @@ def load_requests(con: sqlite3.Connection) -> list[Request]:
             model=str(row[4] or ""),
             umo=str(row[5] or ""),
             status=str(row[6] or ""),
-            seconds=_seconds(row[7], row[8]),
-            cid=str(row[9] or ""),
+            seconds=_seconds_duration(row[7]),
+            cid=str(row[8] or ""),
         )
         for row in rows
     ]
