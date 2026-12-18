@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 try:  # 插件以包的方式加载
     from . import ctx_core
@@ -112,11 +112,22 @@ class OffPeak:
     def ranges(self) -> list[tuple[int, int]]:
         result = []
         for start_text, end_text in self.windows:
-            start, end = _minutes(start_text), _minutes(end_text)
+            start = _minutes(start_text, allow_24=False)
+            end = _minutes(end_text, allow_24=True)
             if start is None or end is None or start >= end:
                 continue
             result.append((start, end))
-        return result
+        if not result:
+            return []
+        result.sort()
+        merged: list[tuple[int, int]] = [result[0]]
+        for start, end in result[1:]:
+            prev_s, prev_e = merged[-1]
+            if start <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, end))
+            else:
+                merged.append((start, end))
+        return merged
 
     def is_workday(self, day) -> bool:
         key = day.isoformat()
@@ -133,6 +144,14 @@ class OffPeak:
         minute = at.hour * 60 + at.minute
         return any(start <= minute < end for start, end in self.ranges())
 
+    def peak_hours(self) -> list[bool]:
+        """工作日 24 个小时（0..23）各是否落在峰时窗口内，供前端时段图着色。"""
+        intervals = self.ranges()
+        return [
+            any(start < (hour + 1) * 60 and end > hour * 60 for start, end in intervals)
+            for hour in range(24)
+        ]
+
     def factor(self, at: datetime | None) -> float:
         if not self.enabled or at is None:
             return 1.0
@@ -141,12 +160,47 @@ class OffPeak:
         return max(0.0, min(1.0, float(self.discount)))
 
     def next_change(self, at: datetime) -> int | None:
-        """离下一次峰↔谷切换还有几分钟（最多往后找 8 天）。"""
+        """离下一次峰↔谷切换还有几分钟（按区间边界快速跳转，最多往后找 31 天）。"""
+        intervals = self.ranges()
+        if not intervals:
+            return None
         base = at.replace(second=0, microsecond=0)
         current = self.is_peak(base)
-        for step in range(1, 8 * 24 * 60 + 1):
-            if self.is_peak(base + timedelta(minutes=step)) != current:
-                return step
+        today = base.date()
+        cur_min = base.hour * 60 + base.minute
+
+        for day_offset in range(0, 32):
+            day = today + timedelta(days=day_offset)
+            if not self.is_workday(day):
+                # 非工作日全天谷时；若当前是峰时，跨入这一天 00:00 即切谷时
+                if current:
+                    delta = day_offset * 1440 - cur_min
+                    if delta > 0:
+                        return delta
+                continue
+
+            for start, end in intervals:
+                if current:
+                    # 当前处于峰时，找当前（或相邻合并后）峰时窗口的结束点
+                    if day_offset == 0 and start <= cur_min < end:
+                        # 若结束点刚好是 24:00 且明天也是工作日且从 00:00 开始峰时，则继续顺延
+                        if end == 1440:
+                            next_day = day + timedelta(days=1)
+                            if self.is_workday(next_day) and intervals[0][0] == 0:
+                                cur_min = 0
+                                break
+                        return end - cur_min
+                    if day_offset > 0 and start == 0:
+                        if end == 1440:
+                            next_day = day + timedelta(days=1)
+                            if self.is_workday(next_day) and intervals[0][0] == 0:
+                                break
+                        return day_offset * 1440 + end - cur_min
+                else:
+                    # 当前处于谷时，找下一个峰时窗口的开始点
+                    if day_offset == 0 and start <= cur_min:
+                        continue
+                    return day_offset * 1440 + start - cur_min
         return None
 
     def describe(self) -> str:
@@ -154,12 +208,14 @@ class OffPeak:
         return f"工作日 {windows}"
 
 
-def _minutes(text: str) -> int | None:
+def _minutes(text: str, *, allow_24: bool = False) -> int | None:
     try:
         hour, minute = str(text).strip().split(":")
         hour, minute = int(hour), int(minute)
     except (TypeError, ValueError):
         return None
+    if allow_24 and hour == 24 and minute == 0:
+        return 1440
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return hour * 60 + minute
@@ -210,7 +266,9 @@ def _parse_windows(raw: object) -> tuple[tuple[str, str], ...]:
                 continue
             start, end = pieces
         start, end = str(start).strip(), str(end).strip()
-        if _minutes(start) is None or _minutes(end) is None:
+        start_min = _minutes(start, allow_24=False)
+        end_min = _minutes(end, allow_24=True)
+        if start_min is None or end_min is None or start_min >= end_min:
             continue
         windows.append((start, end))
     return tuple(windows) or _DEFAULT_WINDOWS
@@ -293,27 +351,40 @@ def normalize_basis(value: object) -> str:
     return "list" if text in {"list", "price", "full", "orig", "原价"} else "official"
 
 
-def peak_state(now: datetime, off: OffPeak) -> dict:
+def _fmt_until(remain: int | None) -> str:
+    if remain is None:
+        return "—"
+    if remain >= 1440:
+        days = remain // 1440
+        hours = (remain % 1440) // 60
+        return f"{days}天{hours}h" if hours else f"{days}天"
+    if remain >= 60:
+        return f"{remain // 60}h{remain % 60:02d}m"
+    return f"{remain}m"
+
+
+def peak_state(now: datetime, off: OffPeak, *, applied: bool | None = None) -> dict:
     """当前处在峰时还是谷时，以及还有多久切换。"""
+    is_applied = off.enabled if applied is None else bool(applied)
     if not off.enabled:
-        return {"enabled": False}
+        return {
+            "enabled": False,
+            "applied": False,
+            "hours": off.peak_hours(),
+        }
     active = off.is_peak(now)
     remain = off.next_change(now)
-    if remain is None:
-        until = "—"
-    elif remain >= 60:
-        until = f"{remain // 60}h{remain % 60:02d}m"
-    else:
-        until = f"{remain}m"
     return {
         "enabled": True,
+        "applied": is_applied,
         "active": active,
         "label": "峰时" if active else "谷时",
-        "until": until,
+        "until": _fmt_until(remain),
         "until_minutes": remain,
         "discount": float(off.discount),
         "windows": "、".join(f"{start}–{end}" for start, end in off.windows),
         "schedule": off.describe(),
+        "hours": off.peak_hours(),
     }
 
 
@@ -331,6 +402,7 @@ class Request:
     status: str
     seconds: float
     cid: str = ""
+    plugin_id: str = ""
 
     @property
     def ctx(self) -> int:
@@ -339,6 +411,16 @@ class Request:
     @property
     def ok(self) -> bool:
         return (self.status or "").strip().lower() in _OK_STATUS
+
+
+def _source_label(plugin_id: str) -> str:
+    pid = (plugin_id or "").strip()
+    if not pid:
+        return "主对话"
+    leaf = pid.split("/")[-1]
+    if leaf.startswith("astrbot_plugin_"):
+        leaf = leaf[len("astrbot_plugin_") :]
+    return leaf or pid
 
 
 def _kind_of(umo: str) -> str:
@@ -365,26 +447,30 @@ def _seconds_duration(value: object) -> float:
 
 def load_requests(con: sqlite3.Connection) -> list[Request]:
     store_local = ctx_core._store_is_local(con)
+    parts = []
     if ctx_core._has_ledger(con):
-        # 4.30.2 起原生请求写 chat_request_stats（duration 直接是秒），
-        # provider_stats 只剩历史行；两边合起来才是完整账本。
-        sql = (
+        # 4.30.2 起原生请求和插件调用都写 chat_request_stats（duration 直接是秒）
+        parts.append(
             "SELECT created_at, token_input_other, token_input_cached, token_output,"
-            "       provider_model, umo, status, duration, conversation_id"
+            "       provider_model, umo, status, duration, conversation_id,"
+            "       COALESCE(plugin_id, '') AS plugin_id"
             "  FROM chat_request_stats"
-            " UNION ALL"
-            " SELECT created_at, token_input_other, token_input_cached, token_output,"
-            "        provider_model, umo, status, end_time - start_time, conversation_id"
-            "   FROM provider_stats WHERE agent_type = 'internal'"
-            " ORDER BY created_at"
         )
-        rows = con.execute(sql).fetchall()
-    else:
-        rows = con.execute(
+    if ctx_core._has_provider_stats(con):
+        # 4.30.2 之前历史行保存在 provider_stats
+        parts.append(
             "SELECT created_at, token_input_other, token_input_cached, token_output,"
-            "       provider_model, umo, status, end_time - start_time, conversation_id"
-            "  FROM provider_stats WHERE agent_type = 'internal' ORDER BY created_at"
-        ).fetchall()
+            "       provider_model, umo, status, end_time - start_time, conversation_id,"
+            "       '' AS plugin_id"
+            "  FROM provider_stats WHERE agent_type = 'internal'"
+        )
+    if not parts:
+        return []
+    if len(parts) == 1:
+        sql = f"{parts[0]} ORDER BY created_at"
+    else:
+        sql = f"SELECT * FROM ({' UNION ALL '.join(parts)}) ORDER BY created_at"
+    rows = con.execute(sql).fetchall()
     return [
         Request(
             at=ctx_core._local(ctx_core._parse_dt(row[0]), store_local),
@@ -396,6 +482,7 @@ def load_requests(con: sqlite3.Connection) -> list[Request]:
             status=str(row[6] or ""),
             seconds=_seconds_duration(row[7]),
             cid=str(row[8] or ""),
+            plugin_id=str(row[9] or ""),
         )
         for row in rows
     ]
@@ -477,15 +564,29 @@ def _label_day(day: datetime, now: datetime) -> str:
     return f"{day.month}-{day.day}"
 
 
-def _day_series(
+def _parse_day(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _day_series_range(
     by_day: dict[str, dict],
-    days: int,
-    now: datetime,
-    prices_note: bool = False,
+    start: date,
+    end: date,
 ) -> list[dict]:
     series = []
-    for offset in range(max(1, days) - 1, -1, -1):
-        day = (now - timedelta(days=offset)).date()
+    span = max(1, (end - start).days + 1)
+    for offset in range(span):
+        day = start + timedelta(days=offset)
         key = day.isoformat()
         raw = by_day.get(key)
         item = _finish(raw) if raw else _finish(_blank())
@@ -500,10 +601,36 @@ def _day_series(
     return series
 
 
+def _day_series(
+    by_day: dict[str, dict],
+    days: int,
+    now: datetime,
+    prices_note: bool = False,
+) -> list[dict]:
+    end = now.date()
+    start = end - timedelta(days=max(1, days) - 1)
+    return _day_series_range(by_day, start, end)
+
+
+def _range_label(start: date, end: date, today: date, is_custom: bool) -> str:
+    if start == end:
+        if start == today:
+            return f"今天 ({start.isoformat()})"
+        if start == today - timedelta(days=1):
+            return f"昨天 ({start.isoformat()})"
+        return f"{start.isoformat()} (周{_WEEKDAYS[start.weekday()]})"
+    span = (end - start).days + 1
+    if not is_custom and end == today:
+        return f"近 {span} 天"
+    return f"{start.isoformat()} 至 {end.isoformat()}（{span} 天）"
+
+
 def compute(
     db_path,
     *,
     days: int = 14,
+    start_date: date | str | None = None,
+    end_date: date | str | None = None,
     prices: ctx_core.Prices | None = None,
     book: PriceBook | None = None,
     off: OffPeak | None = None,
@@ -513,15 +640,19 @@ def compute(
     now: datetime | None = None,
     limit_failures: int = 12,
 ) -> dict:
-    """一次读全表，返回网页/聊天都能用的统计 dict。"""
+    """一次读全表，返回网页/聊天都能用的统计 dict。
+
+    支持按 days（最近 N 天）或显式 start_date / end_date（精确日期区间，含单天）聚合统计窗口；
+    顶部概览（today / week / month / all）始终以 now 为基准，不受查询窗口影响。
+    """
     prices = prices or ctx_core.Prices()
     book = book or PriceBook(default=prices)
-    off = off or OffPeak()
+    configured_off = off or OffPeak()
     basis = normalize_basis(basis)
-    if basis == "list":
-        # 原价口径：不套谷时折扣，当上限估算用
-        off = OffPeak(enabled=False)
+    # 原价口径：不套谷时折扣，当上限估算用；但保留 configured_off 供展示当前时段状态
+    effective_off = OffPeak(enabled=False) if basis == "list" else configured_off
     now = now or datetime.now()
+    today_date = now.date()
 
     con = ctx_core.connect(db_path)
     try:
@@ -537,36 +668,60 @@ def compute(
     by_day: dict[str, dict] = {}
     by_model: dict[str, dict] = {}
     by_kind: dict[str, dict] = {}
+    by_plugin: dict[str, dict] = {}
     by_hour: list[dict] = [_blank() for _ in range(24)]
     by_session: dict[str, dict] = {}
-    failures: list[dict] = []
+    failures: list[tuple[datetime | None, dict]] = []
     latencies: list[float] = []
+    first_date = None
 
-    week_start = (now - timedelta(days=6)).date()
-    days_window = max(1, int(days))
-    window_start = (now - timedelta(days=days_window - 1)).date()
+    # 自然周：周一 00:00 至今（中国/ISO 习惯，Monday=0 ... Sunday=6）
+    week_start = today_date - timedelta(days=today_date.weekday())
+    month_start = today_date.replace(day=1)
+
+    parsed_start = _parse_day(start_date)
+    parsed_end = _parse_day(end_date)
+    is_custom_range = parsed_start is not None or parsed_end is not None
+    if is_custom_range:
+        window_start = parsed_start or parsed_end or today_date
+        window_end = parsed_end or parsed_start or today_date
+        if window_start > window_end:
+            window_start, window_end = window_end, window_start
+        # 安全跨度上限 366 天，避免异常参数生成过多空桶
+        if (window_end - window_start).days > 365:
+            window_start = window_end - timedelta(days=365)
+        days_window = (window_end - window_start).days + 1
+    else:
+        days_window = max(1, int(days))
+        window_end = today_date
+        window_start = today_date - timedelta(days=days_window - 1)
 
     for req in requests:
-        _add(all_b, req, book, off)
-        key = req.at.date().isoformat() if req.at else ""
-        if req.at:
+        _add(all_b, req, book, effective_off)
+        req_date = req.at.date() if req.at else None
+        if req_date:
+            if first_date is None or req_date < first_date:
+                first_date = req_date
+            key = req_date.isoformat()
             bucket = by_day.setdefault(key, _blank())
-            _add(bucket, req, book, off)
-        if req.at and req.at.date() == now.date():
-            _add(today_b, req, book, off)
-        if req.at and week_start <= req.at.date() <= now.date():
-            _add(week_b, req, book, off)
-        if req.at and req.at.year == now.year and req.at.month == now.month:
-            _add(month_b, req, book, off)
-        if req.at and window_start <= req.at.date() <= now.date():
-            _add(window_b, req, book, off)
+            _add(bucket, req, book, effective_off)
+        if req_date and req_date == today_date:
+            _add(today_b, req, book, effective_off)
+        if req_date and week_start <= req_date <= today_date:
+            _add(week_b, req, book, effective_off)
+        if req_date and month_start <= req_date <= today_date:
+            _add(month_b, req, book, effective_off)
 
-        in_window = bool(req.at and window_start <= req.at.date() <= now.date())
+        in_window = bool(req_date and window_start <= req_date <= window_end)
         if in_window:
+            _add(window_b, req, book, effective_off)
             model = req.model or "未记录"
-            _add(by_model.setdefault(model, _blank()), req, book, off)
-            _add(by_kind.setdefault(_kind_of(req.umo), _blank()), req, book, off)
-            _add(by_hour[req.at.hour], req, book, off)
+            _add(by_model.setdefault(model, _blank()), req, book, effective_off)
+            _add(by_kind.setdefault(_kind_of(req.umo), _blank()), req, book, effective_off)
+            plugin_key = (req.plugin_id or "").strip()
+            _add(by_plugin.setdefault(plugin_key, _blank()), req, book, effective_off)
+            if req.at:
+                _add(by_hour[req.at.hour], req, book, effective_off)
 
         cid = getattr(req, "cid", "") or ""
         if cid:
@@ -579,7 +734,7 @@ def compute(
             if req.at and (bucket["last"] is None or req.at > bucket["last"]):
                 bucket["last"] = req.at
             price = book.for_model(req.model)
-            factor = off.factor(req.at)
+            factor = effective_off.factor(req.at)
             bucket["cost"] += (
                 req.miss * price.miss + req.hit * price.hit + req.out * price.out
             ) * factor
@@ -591,10 +746,11 @@ def compute(
                 (
                     req.at,
                     {
-                        "at": ctx_core._fmt_time(req.at),
+                        "at": ctx_core._fmt_time(req.at, now),
                         "model": req.model or "未记录",
                         "status": req.status or "?",
                         "kind": _kind_of(req.umo),
+                        "source": _source_label(req.plugin_id),
                     },
                 )
             )
@@ -609,38 +765,83 @@ def compute(
             "requests_total": item["requests"],
             "cost_total": round(item["cost"], 6),
             "rate_total": round(item["hit"] / ctx * 100, 1) if ctx else 0.0,
-            "last_at": ctx_core._fmt_time(item["last"]),
+            "last_at": ctx_core._fmt_time(item["last"], now),
         }
 
-    series = _day_series(by_day, days_window, now)
-    peak_cost = sum(item["cost"] for item in series)
+    series = _day_series_range(by_day, window_start, window_end)
+    series_cost = sum(item["cost"] for item in series)
+    window_cost_raw = window_b["cost"]
+
     models = sorted(
         ({"model": name, **_finish(item)} for name, item in by_model.items()),
         key=lambda item: (-item["cost"], -item["requests"]),
     )
     for item in models:
-        item["cost"] = round(item["cost"], 6)
-        item["nocache"] = round(item["nocache"], 6)
-        item["saved"] = round(item["saved"], 6)
-    total_cost = sum(item["cost"] for item in models) or 1.0
-    for item in models:
-        item["share"] = round(item["cost"] / total_cost * 100, 1)
+        item["share"] = round(item["cost"] / window_cost_raw * 100, 1) if window_cost_raw > 0 else 0.0
 
     kinds = sorted(
         ({"kind": name, **_finish(item)} for name, item in by_kind.items()),
-        key=lambda item: -item["cost"],
+        key=lambda item: (-item["cost"], -item["requests"]),
     )
     for item in kinds:
-        item["cost"] = round(item["cost"], 6)
-        item["share"] = round(item["cost"] / total_cost * 100, 1)
+        item["share"] = round(item["cost"] / window_cost_raw * 100, 1) if window_cost_raw > 0 else 0.0
 
+    plugins = sorted(
+        (
+            {
+                "plugin_id": pid,
+                "source": _source_label(pid),
+                "is_main": not pid,
+                **_finish(item),
+            }
+            for pid, item in by_plugin.items()
+        ),
+        key=lambda item: (-item["cost"], -item["requests"]),
+    )
+    for item in plugins:
+        item["share"] = round(item["cost"] / window_cost_raw * 100, 1) if window_cost_raw > 0 else 0.0
+
+    single_day = window_start == window_end
+    peak_hour_flags = configured_off.peak_hours()
+    # 单日模式下精确按该日是否工作日判定每小时是否峰时（如周末/节假日全天谷时）
+    single_day_workday = configured_off.is_workday(window_start) if single_day else True
     hours = []
     for hour, bucket in enumerate(by_hour):
         item = _finish(bucket)
-        hours.append({"hour": hour, "requests": item["requests"], "cost": item["cost"], "ctx": item["ctx"]})
+        hours.append(
+            {
+                "hour": hour,
+                "label": f"{hour:02d}:00",
+                **item,
+                "is_peak_hour": (
+                    peak_hour_flags[hour] and single_day_workday
+                    if configured_off.enabled
+                    else False
+                ),
+            }
+        )
 
-    daily_used = _finish(today_b)["cost"]
-    month_used = _finish(month_b)["cost"]
+    today_fin = _finish(today_b)
+    week_fin = _finish(week_b)
+    week_fin["start"] = week_start.isoformat()
+    week_fin["end"] = today_date.isoformat()
+    week_fin["range_label"] = (
+        f"{week_start.month}/{week_start.day}–{today_date.month}/{today_date.day}"
+        if week_start != today_date
+        else f"{today_date.month}/{today_date.day} (周一)"
+    )
+
+    month_fin = _finish(month_b)
+    month_fin["start"] = month_start.isoformat()
+    month_fin["end"] = today_date.isoformat()
+    month_fin["range_label"] = f"{today_date.month}月"
+
+    all_fin = _finish(all_b)
+    all_fin["since"] = first_date.isoformat() if first_date else ""
+    all_fin["active_days"] = len(by_day)
+
+    daily_used = today_fin["cost"]
+    month_used = month_fin["cost"]
     budget = {
         "daily": round(float(daily_budget or 0), 4),
         "daily_used": daily_used,
@@ -652,19 +853,30 @@ def compute(
 
     return {
         "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "today_date": today_date.isoformat(),
         "days": days_window,
+        "range": {
+            "start": window_start.isoformat(),
+            "end": window_end.isoformat(),
+            "days": days_window,
+            "single_day": single_day,
+            "is_workday": single_day_workday,
+            "custom": is_custom_range,
+            "label": _range_label(window_start, window_end, today_date, is_custom_range),
+        },
         "basis": basis,
         "basis_label": basis_label(basis),
-        "peak": peak_state(now, off),
+        "peak": peak_state(now, configured_off, applied=effective_off.enabled),
         "budget": budget,
-        "all": _finish(all_b),
-        "today": _finish(today_b),
-        "week": _finish(week_b),
-        "month": _finish(month_b),
-        "window": {**_finish(window_b), "cost_series": round(peak_cost, 6)},
+        "all": all_fin,
+        "today": today_fin,
+        "week": week_fin,
+        "month": month_fin,
+        "window": {**_finish(window_b), "cost_series": round(series_cost, 6)},
         "series": series,
         "by_model": models,
         "by_kind": kinds,
+        "by_plugin": plugins,
         "by_hour": hours,
         "failures": recent_failures,
         "latency": {
@@ -700,23 +912,31 @@ def _brief(summary: dict) -> str:
     week = summary.get("week", {})
     month = summary.get("month", {})
     all_time = summary.get("all", {})
-    line = (
+    lines = [
         f"今日 {ctx_core._money(today.get('cost', 0))}{_peak_note(today)}（{today.get('requests', 0)} 次）"
         f" · 本周 {ctx_core._money(week.get('cost', 0))}"
         f" · 本月 {ctx_core._money(month.get('cost', 0))}"
         f" · 累计 {ctx_core._money(all_time.get('cost', 0))}"
-    )
+    ]
     budget = summary.get("budget") or {}
+    budget_parts = []
     if budget.get("daily"):
-        line += f"\n日预算 {ctx_core._money(budget['daily_used'])} / {ctx_core._money(budget['daily'])}"
-        line += f"（{budget['daily_rate']:.0f}%）"
+        budget_parts.append(
+            f"日预算 {ctx_core._money(budget['daily_used'])} / {ctx_core._money(budget['daily'])}"
+            f"（{budget['daily_rate']:.0f}%）"
+        )
     if budget.get("monthly"):
-        line += f" · 月预算 {ctx_core._money(budget['monthly_used'])} / {ctx_core._money(budget['monthly'])}"
-        line += f"（{budget['monthly_rate']:.0f}%）"
+        budget_parts.append(
+            f"月预算 {ctx_core._money(budget['monthly_used'])} / {ctx_core._money(budget['monthly'])}"
+            f"（{budget['monthly_rate']:.0f}%）"
+        )
+    if budget_parts:
+        lines.append(" · ".join(budget_parts))
     peak = summary.get("peak") or {}
     if peak.get("enabled"):
-        line += f"\n当前{peak['label']}，{peak['until']} 后切换（谷时 {peak['discount'] * 10:g} 折）"
-    return line
+        suffix = f"（谷时 {peak['discount'] * 10:g} 折）" if peak.get("applied", True) else "（原价口径未打折）"
+        lines.append(f"当前{peak['label']}，{peak['until']} 后切换{suffix}")
+    return "\n".join(lines)
 
 
 def render_brief(summary: dict) -> str:

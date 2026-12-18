@@ -14,7 +14,13 @@ AstrBot 4.30 把会话改成事件溯源存储（conversations_v3 + conversation
 1.3.3 版本号对齐发布：代码与 1.3.2 一致，用于插件市场按新版本重新拉取打包。
 1.3.4 适配 AstrBot 4.30.2：每次请求明细从 provider_stats 迁到 chat_request_stats，
         读取时两张表按时间合并，历史账本和新请求都还在（页面不再停在升级前）。
-网页统计页可在官方口径 / 原价口径之间切换。
+1.4.0 口径与细节修复 + 面板视觉升级：
+        - 本周花费改为自然周（周一至今）而非滚动近 7 天；
+        - 失败/中断的 0-token 请求不再把会话当前上下文覆盖清零；
+        - 会话页与聊天命令单条花费同步支持 model_prices 按模型单价覆盖；
+        - 峰谷徽标与预算条解耦（未配预算也常驻显示），修复峰谷色彩语义与默认口径同步；
+        - 新增调用来源（主对话 / 各插件）统计，重构面板样式、交互式趋势图与时段图。
+网页统计页与会话页均可在官方口径 / 原价口径之间即时切换。
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ except ImportError:  # pragma: no cover - 兜底，兼容个别加载方式
     import ctx_stats  # type: ignore[no-redef]
 
 PLUGIN_NAME = "astrbot_plugin_ctx_view"
-PLUGIN_VERSION = "1.3.4"
+PLUGIN_VERSION = "1.4.0"
 
 
 @register(
@@ -145,10 +151,17 @@ class CtxViewPlugin(Star):
             self._cfg_float("monthly_budget", 0.0),
         )
 
+    def _resolve_db(self) -> str:
+        if self._db_path:
+            return self._db_path
+        self._db_path = self._cfg_str("db_path", "") or ctx_core.find_db()
+        return self._db_path
+
     def _options(self, mode: str) -> dict:
         return {
             "mode": mode,
             "prices": self._prices(),
+            "price_for": self._book().for_model,
             "factor": self._factor(),
             "max_ctx": self._cfg_int("max_context_tokens", 1_000_000),
             "recent": self._cfg_int("recent_count", 3),
@@ -165,12 +178,21 @@ class CtxViewPlugin(Star):
             logger.debug(f"[ctx_view] 读取当前会话 id 失败：{exc}")
             return None
 
-    async def _summary(self, days: int | None = None, basis: str | None = None) -> dict:
+    async def _summary(
+        self,
+        days: int | None = None,
+        basis: str | None = None,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict:
         daily, monthly = self._budgets()
         return await asyncio.to_thread(
             ctx_stats.compute,
-            self._db_path,
+            self._resolve_db(),
             days=days or self._stats_days(),
+            start_date=start_date,
+            end_date=end_date,
             prices=self._prices(),
             book=self._book(),
             off=self._offpeak(),
@@ -180,7 +202,8 @@ class CtxViewPlugin(Star):
         )
 
     async def _report(self, event: AstrMessageEvent, mode: str, days: int | None = None) -> str:
-        if not self._db_path:
+        db_path = self._resolve_db()
+        if not db_path:
             return "找不到 data_v4.db。请在 AstrBot 面板的插件配置里填写 db_path。"
         umo = getattr(event, "unified_msg_origin", "") or ""
         cid = await self._current_cid(event, umo)
@@ -191,7 +214,7 @@ class CtxViewPlugin(Star):
                 return ctx_stats.render_stats(data, span)
             report = await asyncio.to_thread(
                 ctx_core.build_report,
-                self._db_path,
+                db_path,
                 cid,
                 umo,
                 current_cid=cid,
@@ -202,7 +225,7 @@ class CtxViewPlugin(Star):
                 report = f"{report}\n\n{ctx_stats.render_brief(summary)}"
             return report
         except FileNotFoundError:
-            return f"数据库不见了：{self._db_path}"
+            return f"数据库不见了：{db_path}"
         except Exception as exc:  # noqa: BLE001
             logger.exception("[ctx_view] 生成上下文报告失败")
             return f"读上下文失败：{type(exc).__name__}: {exc}"
@@ -210,7 +233,8 @@ class CtxViewPlugin(Star):
     # ------------------------------------------------------------------ 网页视图
     async def page_overview(self):
         """网页视图数据：全局概览 + 会话列表 + 选中会话的最近请求明细。"""
-        if not self._db_path:
+        db_path = self._resolve_db()
+        if not db_path:
             return error_response(
                 "没找到 data_v4.db，请在插件配置里填写 db_path。", status_code=503
             )
@@ -221,12 +245,14 @@ class CtxViewPlugin(Star):
             recent = 10
         basis = self._request_basis()
         try:
+            book = self._book()
             data = await asyncio.to_thread(
                 ctx_core.collect,
-                self._db_path,
+                db_path,
                 cid,
                 None,
                 prices=self._prices(),
+                price_for=book.for_model,
                 factor=self._factor(basis),
                 max_ctx=self._cfg_int("max_context_tokens", 1_000_000),
                 recent=max(1, min(recent, 50)),
@@ -234,7 +260,7 @@ class CtxViewPlugin(Star):
             )
             summary = await self._summary(basis=basis)
         except FileNotFoundError:
-            return error_response(f"数据库不见了：{self._db_path}", status_code=404)
+            return error_response(f"数据库不见了：{db_path}", status_code=404)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[ctx_view] 读取网页视图数据失败")
             return error_response(
@@ -254,16 +280,25 @@ class CtxViewPlugin(Star):
         return json_response(data)
 
     async def page_stats(self):
-        """统计视图数据：按天趋势、模型/渠道/小时拆分、失败请求。"""
-        if not self._db_path:
+        """统计视图数据：按天/自定义日期范围趋势、模型/渠道/来源/小时拆分、失败请求。"""
+        db_path = self._resolve_db()
+        if not db_path:
             return error_response(
                 "没找到 data_v4.db，请在插件配置里填写 db_path。", status_code=503
             )
-        days = self._stats_days(request.query.get("days"))
+        start = (request.query.get("start") or "").strip() or None
+        end = (request.query.get("end") or "").strip() or None
+        raw_days = request.query.get("days")
+        days = self._stats_days(raw_days if raw_days is not None else 1)
         try:
-            data = await self._summary(days, basis=self._request_basis())
+            data = await self._summary(
+                days,
+                basis=self._request_basis(),
+                start_date=start,
+                end_date=end,
+            )
         except FileNotFoundError:
-            return error_response(f"数据库不见了：{self._db_path}", status_code=404)
+            return error_response(f"数据库不见了：{db_path}", status_code=404)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[ctx_view] 读取统计视图数据失败")
             return error_response(
@@ -276,26 +311,31 @@ class CtxViewPlugin(Star):
     async def cmd_ctx(self, event: AstrMessageEvent):
         """当前会话：消息条数、上下文 token、缓存命中率、这一次的花费。"""
         yield event.plain_result(await self._report(event, "current"))
+        event.stop_event()
 
     @filter.command("上下文今日", alias={"ctx今日"}, desc="今天一共花了多少钱、几个请求")
     async def cmd_ctx_today(self, event: AstrMessageEvent):
         """今天的汇总 + 当前会话的这一次。"""
         yield event.plain_result(await self._report(event, "stats", 1))
+        event.stop_event()
 
     @filter.command("上下文统计", alias={"上下文花费", "ctxstats"}, desc="最近几天的花费、命中率与模型分布")
     async def cmd_ctx_stats(self, event: AstrMessageEvent):
         """最近 stats_days 天（默认 14）的汇总。"""
         yield event.plain_result(await self._report(event, "stats"))
+        event.stop_event()
 
     @filter.command("上下文全部", alias={"全部上下文", "所有上下文", "ctxall"}, desc="列出所有会话的上下文大小与花费")
     async def cmd_ctx_all(self, event: AstrMessageEvent):
         """所有会话按最近活动排序。"""
         yield event.plain_result(await self._report(event, "all"))
+        event.stop_event()
 
     @filter.command("上下文帮助", alias={"ctxhelp"}, desc="看上下文的用法说明")
     async def cmd_ctx_help(self, event: AstrMessageEvent):
         """用法说明。"""
         yield event.plain_result(ctx_core.render_help())
+        event.stop_event()
 
     async def terminate(self):
         """插件卸载/重载时不需要清理什么东西。"""

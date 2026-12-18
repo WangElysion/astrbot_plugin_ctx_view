@@ -18,8 +18,8 @@ from __future__ import annotations
 import glob
 import os
 import sqlite3
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +27,7 @@ from typing import Callable
 # ctx_stats 里的 OffPeak.factor 就是这种形状；ctx_core 不 import ctx_stats，
 # 所以由调用方（插件）把它传进来，避免循环导入。
 Factor = Callable[[datetime | None], float]
+PriceResolver = Callable[[str], "Prices"]
 
 DB_FILENAME = "data_v4.db"
 
@@ -35,7 +36,21 @@ PRICE_MISS = 2.0 / 1_000_000
 PRICE_HIT = 0.04 / 1_000_000
 PRICE_OUT = 8.0 / 1_000_000
 
-LOCAL_OFFSET = timedelta(hours=8)
+_DEFAULT_LOCAL_OFFSET = timedelta(hours=8)
+
+
+def _local_offset() -> timedelta:
+    """取本机 UTC 偏移；异常时回退东八区。"""
+    try:
+        offset = datetime.now().astimezone().utcoffset()
+        if offset is not None:
+            return offset
+    except Exception:  # noqa: BLE001
+        pass
+    return _DEFAULT_LOCAL_OFFSET
+
+
+LOCAL_OFFSET = _local_offset()
 
 _KIND_LABEL = {
     "FriendMessage": "私聊",
@@ -55,6 +70,17 @@ class Prices:
 
     def cost(self, miss: int, hit: int, out: int) -> float:
         return miss * self.miss + hit * self.hit + out * self.out
+
+
+def _resolve_prices(prices: Prices, price_for: PriceResolver | None, model: str) -> Prices:
+    """按模型取单价；未提供解析函数或调用失败时回退默认单价。"""
+    if price_for is None:
+        return prices
+    try:
+        resolved = price_for(model)
+        return resolved if isinstance(resolved, Prices) else prices
+    except Exception:  # noqa: BLE001
+        return prices
 
 
 def _discount(factor: Factor | None, at: datetime | None) -> float:
@@ -95,13 +121,30 @@ def _pct(part: float, whole: float) -> str:
 
 
 def _parse_dt(value: object) -> datetime | None:
-    """把库里的时间字符串解析成 naive datetime（先不判断时区）。"""
+    """把库里的时间字符串解析成 naive datetime。
+
+    如果字符串明确携带时区信息（如 +08:00 或 Z），统一转为 UTC naive，
+    再由上层按 store_local 逻辑处理；不带时区的保持原样。
+    """
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
         return value
     if not value:
         return None
-    text = str(value).strip().replace("T", " ")
-    text = text.split("+")[0].rstrip("Z")
+    raw = str(value).strip()
+    if not raw:
+        return None
+    # 优先走标准 ISO 解析，正确处理带时区偏移和微秒
+    iso_candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+    except ValueError:
+        pass
+    text = raw.replace("T", " ").split("+")[0].rstrip("Zz")
     for fmt, size in (
         ("%Y-%m-%d %H:%M:%S", 19),
         ("%Y-%m-%d %H:%M", 16),
@@ -114,22 +157,35 @@ def _parse_dt(value: object) -> datetime | None:
     return None
 
 
-def _has_ledger(con: sqlite3.Connection) -> bool:
-    """4.30.2 起才有 chat_request_stats；老库只有 provider_stats。"""
+def _has_table(con: sqlite3.Connection, name: str) -> bool:
     try:
         row = con.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_request_stats'"
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
         ).fetchone()
     except sqlite3.Error:
         return False
     return row is not None
 
 
+def _has_ledger(con: sqlite3.Connection) -> bool:
+    """4.30.2 起才有 chat_request_stats；老库只有 provider_stats。"""
+    return _has_table(con, "chat_request_stats")
+
+
+def _has_provider_stats(con: sqlite3.Connection) -> bool:
+    return _has_table(con, "provider_stats")
+
+
 def _store_is_local(con: sqlite3.Connection) -> bool:
     """AstrBot 的 created_at 存 UTC；万一某个版本改成存本地时间，用最新一条判断。"""
-    sources = ["SELECT created_at FROM provider_stats WHERE agent_type = 'internal'"]
+    sources = []
+    if _has_provider_stats(con):
+        sources.append("SELECT created_at FROM provider_stats WHERE agent_type = 'internal'")
     if _has_ledger(con):
         sources.append("SELECT created_at FROM chat_request_stats")
+    if not sources:
+        return False
     try:
         row = con.execute(
             "SELECT MAX(created_at) FROM (" + " UNION ALL ".join(sources) + ")"
@@ -139,14 +195,18 @@ def _store_is_local(con: sqlite3.Connection) -> bool:
     latest = _parse_dt(row[0] if row else None)
     if latest is None:
         return False
-    # 若把本地时间当成 UTC 看，会比“现在”晚 8 小时，这里用 1 小时做分界
-    return latest - datetime.utcnow() > timedelta(hours=1)
+    offset = _local_offset()
+    if offset <= timedelta(hours=1):
+        return False
+    # 若把本地时间当成 UTC 看，会比当前 UTC 晚约 offset，这里用 1 小时做分界
+    utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return latest - utc_now > timedelta(hours=1)
 
 
 def _local(dt: datetime | None, store_local: bool) -> datetime | None:
     if dt is None:
         return None
-    return dt if store_local else dt + LOCAL_OFFSET
+    return dt if store_local else dt + _local_offset()
 
 
 def _fmt_time(dt: datetime | None, now: datetime | None = None) -> str:
@@ -161,6 +221,9 @@ def _fmt_time(dt: datetime | None, now: datetime | None = None) -> str:
 # ---------------------------------------------------------------- 数据结构
 
 
+_OK_STATUS = {"completed", "success", "ok", ""}
+
+
 @dataclass
 class Stat:
     """一次请求的 token 明细。"""
@@ -170,6 +233,8 @@ class Stat:
     hit: int
     out: int
     model: str = ""
+    status: str = "completed"
+    plugin_id: str = ""
 
     @property
     def ctx(self) -> int:
@@ -182,6 +247,10 @@ class Stat:
     @property
     def rate(self) -> float:
         return self.hit / self.ctx if self.ctx else 0.0
+
+    @property
+    def ok(self) -> bool:
+        return (self.status or "").strip().lower() in _OK_STATUS
 
     def cost(self, prices: Prices) -> float:
         return prices.cost(self.miss, self.hit, self.out)
@@ -234,96 +303,113 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
         raise FileNotFoundError(f"找不到数据库：{path}")
     try:
         con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)
+        con.execute("PRAGMA temp_store = MEMORY")
         con.execute("SELECT 1 FROM conversations_v3 LIMIT 1").fetchone()
     except sqlite3.Error:
         con = sqlite3.connect(str(path.resolve()), timeout=5.0)
+        con.execute("PRAGMA temp_store = MEMORY")
     con.row_factory = sqlite3.Row
     return con
 
 
 _SESSIONS_SQL = """
+WITH rebased_seq AS (
+    SELECT conversation_ref, MAX(seq) AS base_seq
+    FROM conversation_events
+    WHERE type = 'context.rebased'
+    GROUP BY conversation_ref
+),
+rebased AS (
+    SELECT
+        r.conversation_ref,
+        r.seq                                                  AS base_seq,
+        COALESCE(json_array_length(r.payload, '$.messages'), 0) AS base_msgs,
+        COALESCE(length(r.payload), 0)                         AS base_chars
+    FROM conversation_events r
+    JOIN rebased_seq s
+      ON s.conversation_ref = r.conversation_ref AND s.base_seq = r.seq
+    WHERE r.type = 'context.rebased'
+),
+appended AS (
+    SELECT
+        e.conversation_ref,
+        COUNT(*)                           AS new_msgs,
+        COALESCE(SUM(length(e.payload)), 0) AS new_chars
+    FROM conversation_events e
+    LEFT JOIN rebased_seq s ON s.conversation_ref = e.conversation_ref
+    WHERE e.type = 'message.appended'
+      AND e.seq > COALESCE(s.base_seq, -1)
+    GROUP BY e.conversation_ref
+)
 SELECT
-    c.conversation_id                                   AS cid,
-    c.umo                                               AS umo,
-    c.title                                             AS title,
-    c.updated_at                                        AS updated_at,
-    COALESCE((
-        SELECT json_array_length(r.payload, '$.messages')
-        FROM conversation_events r
-        WHERE r.conversation_ref = c.id AND r.type = 'context.rebased'
-        ORDER BY r.seq DESC LIMIT 1
-    ), 0)                                               AS base_msgs,
-    COALESCE((
-        SELECT length(r.payload)
-        FROM conversation_events r
-        WHERE r.conversation_ref = c.id AND r.type = 'context.rebased'
-        ORDER BY r.seq DESC LIMIT 1
-    ), 0)                                               AS base_chars,
-    (
-        SELECT COUNT(*) FROM conversation_events e
-        WHERE e.conversation_ref = c.id AND e.type = 'message.appended'
-          AND e.seq > COALESCE((
-              SELECT MAX(r2.seq) FROM conversation_events r2
-              WHERE r2.conversation_ref = c.id AND r2.type = 'context.rebased'
-          ), -1)
-    )                                                   AS new_msgs,
-    COALESCE((
-        SELECT SUM(length(e.payload)) FROM conversation_events e
-        WHERE e.conversation_ref = c.id AND e.type = 'message.appended'
-          AND e.seq > COALESCE((
-              SELECT MAX(r2.seq) FROM conversation_events r2
-              WHERE r2.conversation_ref = c.id AND r2.type = 'context.rebased'
-          ), -1)
-    ), 0)                                               AS new_chars
+    c.conversation_id                   AS cid,
+    c.umo                               AS umo,
+    c.title                             AS title,
+    c.updated_at                        AS updated_at,
+    COALESCE(r.base_msgs, 0)            AS base_msgs,
+    COALESCE(r.base_chars, 0)           AS base_chars,
+    COALESCE(a.new_msgs, 0)             AS new_msgs,
+    COALESCE(a.new_chars, 0)            AS new_chars
 FROM conversations_v3 c
+LEFT JOIN rebased r ON r.conversation_ref = c.id
+LEFT JOIN appended a ON a.conversation_ref = c.id
 ORDER BY c.updated_at DESC
 """
 
-_LATEST_STATS_LEDGER_SQL = """
-    SELECT conversation_id AS cid, created_at,
-           token_input_other AS miss, token_input_cached AS hit,
-           token_output AS out, provider_model AS model
-    FROM chat_request_stats
-    WHERE conversation_id IS NOT NULL AND conversation_id <> ''
-    UNION ALL
-"""
 
-_LATEST_STATS_SQL = """
-WITH u AS (
-{ledger}
-    SELECT conversation_id AS cid, created_at,
-           token_input_other AS miss, token_input_cached AS hit,
-           token_output AS out, provider_model AS model
-    FROM provider_stats
-    WHERE conversation_id IS NOT NULL AND conversation_id <> ''
-      AND agent_type = 'internal'
-),
-ranked AS (
-    SELECT u.*, ROW_NUMBER() OVER (PARTITION BY cid ORDER BY created_at DESC) AS rn
-    FROM u
-)
-SELECT cid, created_at, miss, hit, out, model FROM ranked WHERE rn = 1
-"""
-
-
-def _latest_stats_sql(con: sqlite3.Connection) -> str:
-    """每个会话最新一条请求记录；新旧两张表按时间合并后取。"""
-    ledger = _LATEST_STATS_LEDGER_SQL if _has_ledger(con) else ""
-    return _LATEST_STATS_SQL.format(ledger=ledger)
+def _latest_stats_sql(con: sqlite3.Connection) -> str | None:
+    """每个会话最新一条有效请求（有 token 记录）；避免失败/中断请求把上下文清零。"""
+    parts = []
+    if _has_ledger(con):
+        parts.append(
+            "SELECT conversation_id AS cid, created_at,"
+            "       token_input_other AS miss, token_input_cached AS hit,"
+            "       token_output AS out, provider_model AS model,"
+            "       status, COALESCE(plugin_id, '') AS plugin_id"
+            "  FROM chat_request_stats"
+            " WHERE conversation_id IS NOT NULL AND conversation_id <> ''"
+            "   AND (COALESCE(token_input_other, 0) + COALESCE(token_input_cached, 0)) > 0"
+        )
+    if _has_provider_stats(con):
+        parts.append(
+            "SELECT conversation_id AS cid, created_at,"
+            "       token_input_other AS miss, token_input_cached AS hit,"
+            "       token_output AS out, provider_model AS model,"
+            "       status, '' AS plugin_id"
+            "  FROM provider_stats"
+            " WHERE conversation_id IS NOT NULL AND conversation_id <> ''"
+            "   AND agent_type = 'internal'"
+            "   AND (COALESCE(token_input_other, 0) + COALESCE(token_input_cached, 0)) > 0"
+        )
+    if not parts:
+        return None
+    union_sql = "\n    UNION ALL\n    ".join(parts)
+    return (
+        f"WITH u AS (\n    {union_sql}\n),\n"
+        "ranked AS (\n"
+        "    SELECT u.*, ROW_NUMBER() OVER (PARTITION BY cid ORDER BY created_at DESC) AS rn\n"
+        "    FROM u\n"
+        ")\n"
+        "SELECT cid, created_at, miss, hit, out, model, status, plugin_id FROM ranked WHERE rn = 1"
+    )
 
 
 def fetch_sessions(con: sqlite3.Connection, store_local: bool | None = None) -> list[Session]:
     if store_local is None:
         store_local = _store_is_local(con)
     latest: dict[str, Stat] = {}
-    for row in con.execute(_latest_stats_sql(con)):
-        latest[str(row["cid"])] = Stat(
-            at=_local(_parse_dt(row["created_at"]), store_local),
-            miss=int(row["miss"] or 0),
-            hit=int(row["hit"] or 0),
-            out=int(row["out"] or 0),
-            model=str(row["model"] or ""),
-        )
+    stats_sql = _latest_stats_sql(con)
+    if stats_sql:
+        for row in con.execute(stats_sql):
+            latest[str(row["cid"])] = Stat(
+                at=_local(_parse_dt(row["created_at"]), store_local),
+                miss=int(row["miss"] or 0),
+                hit=int(row["hit"] or 0),
+                out=int(row["out"] or 0),
+                model=str(row["model"] or ""),
+                status=str(row["status"] or ""),
+                plugin_id=str(row["plugin_id"] or ""),
+            )
 
     sessions: list[Session] = []
     for row in con.execute(_SESSIONS_SQL):
@@ -347,30 +433,33 @@ def fetch_recent(
 ) -> list[Stat]:
     if store_local is None:
         store_local = _store_is_local(con)
+    parts = []
+    params: list[object] = []
     if _has_ledger(con):
-        sql = (
-            "SELECT created_at, miss, hit, out, model FROM ("
-            "  SELECT created_at, token_input_other AS miss, token_input_cached AS hit,"
-            "         token_output AS out, provider_model AS model"
-            "  FROM chat_request_stats WHERE conversation_id = ?"
-            "  UNION ALL"
-            "  SELECT created_at, token_input_other, token_input_cached, token_output,"
-            "         provider_model"
-            "  FROM provider_stats"
-            "  WHERE conversation_id = ? AND agent_type = 'internal'"
-            ") ORDER BY created_at DESC LIMIT ?"
-        )
-        params = (cid, cid, max(1, int(limit)))
-    else:
-        sql = (
+        parts.append(
             "SELECT created_at, token_input_other AS miss, token_input_cached AS hit,"
-            "       token_output AS out, provider_model AS model"
+            "       token_output AS out, provider_model AS model,"
+            "       status, COALESCE(plugin_id, '') AS plugin_id"
+            "  FROM chat_request_stats WHERE conversation_id = ?"
+        )
+        params.append(cid)
+    if _has_provider_stats(con):
+        parts.append(
+            "SELECT created_at, token_input_other AS miss, token_input_cached AS hit,"
+            "       token_output AS out, provider_model AS model,"
+            "       status, '' AS plugin_id"
             "  FROM provider_stats"
             " WHERE conversation_id = ? AND agent_type = 'internal'"
-            " ORDER BY created_at DESC LIMIT ?"
         )
-        params = (cid, max(1, int(limit)))
-    rows = con.execute(sql, params).fetchall()
+        params.append(cid)
+    if not parts:
+        return []
+    params.append(max(1, int(limit)))
+    if len(parts) == 1:
+        sql = f"{parts[0]} ORDER BY created_at DESC LIMIT ?"
+    else:
+        sql = f"SELECT * FROM ({' UNION ALL '.join(parts)}) ORDER BY created_at DESC LIMIT ?"
+    rows = con.execute(sql, tuple(params)).fetchall()
     return [
         Stat(
             at=_local(_parse_dt(row["created_at"]), store_local),
@@ -378,6 +467,8 @@ def fetch_recent(
             hit=int(row["hit"] or 0),
             out=int(row["out"] or 0),
             model=str(row["model"] or ""),
+            status=str(row["status"] or ""),
+            plugin_id=str(row["plugin_id"] or ""),
         )
         for row in rows
     ]
@@ -399,25 +490,44 @@ def pick_session(sessions: list[Session], cid: str | None, umo: str | None) -> S
 # ---------------------------------------------------------------- 结构化数据（给网页视图）
 
 
-def _stat_payload(stat: Stat, prices: Prices, factor: Factor | None = None) -> dict:
+def _stat_payload(
+    stat: Stat,
+    prices: Prices,
+    factor: Factor | None = None,
+    *,
+    price_for: PriceResolver | None = None,
+    now: datetime | None = None,
+) -> dict:
     """一次请求的明细，前端直接拿去画表。"""
+    p = _resolve_prices(prices, price_for, stat.model)
     ratio = _discount(factor, stat.at)
+    gross = stat.cost(p)
     return {
-        "at": _fmt_time(stat.at),
+        "at": _fmt_time(stat.at, now),
         "at_ts": int(stat.at.timestamp()) if stat.at else None,
         "ctx": stat.ctx,
         "miss": stat.miss,
         "hit": stat.hit,
         "out": stat.out,
         "rate": round(stat.rate * 100, 1),
-        "cost": round(stat.cost(prices) * ratio, 6),
-        "cost_miss": round(prices.cost(stat.ctx, 0, stat.out) * ratio, 6),
+        "cost": round(gross * ratio, 6),
+        "cost_gross": round(gross, 6),
+        "cost_miss": round(p.cost(stat.ctx, 0, stat.out) * ratio, 6),
         "model": stat.model,
+        "status": stat.status or "completed",
+        "ok": stat.ok,
         "factor": round(ratio, 4),
     }
 
 
-def _session_payload(session: Session, prices: Prices, factor: Factor | None = None) -> dict:
+def _session_payload(
+    session: Session,
+    prices: Prices,
+    factor: Factor | None = None,
+    *,
+    price_for: PriceResolver | None = None,
+    now: datetime | None = None,
+) -> dict:
     """一个会话的概览；没有请求记录时给按字数的粗略估算。"""
     bits = (session.umo or "").split(":")
     kind = _KIND_LABEL.get(bits[1], bits[1]) if len(bits) > 1 else ""
@@ -427,7 +537,7 @@ def _session_payload(session: Session, prices: Prices, factor: Factor | None = N
         "title": session.title,
         "label": session_label(session),
         "kind": kind,
-        "updated": _fmt_time(session.updated),
+        "updated": _fmt_time(session.updated, now),
         "updated_ts": int(session.updated.timestamp()) if session.updated else None,
         "messages": session.messages,
         "chars": session.chars,
@@ -446,13 +556,16 @@ def _session_payload(session: Session, prices: Prices, factor: Factor | None = N
                 "out": None,
                 "rate": None,
                 "cost": None,
+                "cost_gross": None,
                 "cost_miss": None,
                 "model": "",
+                "status": "",
+                "ok": True,
                 "factor": None,
             }
         )
     else:
-        payload.update(_stat_payload(session.last, prices, factor))
+        payload.update(_stat_payload(session.last, prices, factor, price_for=price_for, now=now))
     return payload
 
 
@@ -462,6 +575,7 @@ def collect(
     umo: str | None = None,
     *,
     prices: Prices = Prices(),
+    price_for: PriceResolver | None = None,
     factor: Factor | None = None,
     max_ctx: int = 0,
     recent: int = 10,
@@ -471,23 +585,31 @@ def collect(
 
     插件网页视图调这个，返回纯 JSON 可序列化的 dict。
     """
+    now = datetime.now()
     con = connect(db_path)
     try:
-        sessions = fetch_sessions(con)
+        store_local = _store_is_local(con)
+        sessions = fetch_sessions(con, store_local=store_local)
         selected = pick_session(sessions, cid, umo)
         stats: list[Stat] = []
         if selected is not None:
-            stats = fetch_recent(con, selected.cid, limit=max(1, int(recent)))
-            if stats:
-                selected.last = stats[0]
-        items = [_session_payload(s, prices, factor) for s in sessions[: max(1, int(limit))]]
+            stats = fetch_recent(con, selected.cid, limit=max(1, int(recent)), store_local=store_local)
+            latest_valid = next((s for s in stats if s.ctx > 0), None)
+            if latest_valid is not None:
+                selected.last = latest_valid
+        items = [
+            _session_payload(s, prices, factor, price_for=price_for, now=now)
+            for s in sessions[: max(1, int(limit))]
+        ]
         detail = None
         if selected is not None:
-            detail = _session_payload(selected, prices, factor)
-            detail["recent"] = [_stat_payload(s, prices, factor) for s in stats]
+            detail = _session_payload(selected, prices, factor, price_for=price_for, now=now)
+            detail["recent"] = [
+                _stat_payload(s, prices, factor, price_for=price_for, now=now) for s in stats
+            ]
         return {
             "db": str(db_path),
-            "now": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "now": now.strftime("%Y-%m-%d %H:%M:%S"),
             "max_ctx": int(max_ctx or 0),
             "prices": {
                 "miss": prices.miss * 1_000_000,
@@ -522,12 +644,14 @@ def render_current(
     max_ctx: int = 0,
     show_model: bool = False,
     factor: Factor | None = None,
+    price_for: PriceResolver | None = None,
 ) -> str:
+    now = datetime.now()
     lines = [f"【上下文】{session_label(session)}"]
 
     meta = []
     if session.updated:
-        meta.append(f"更新 {_fmt_time(session.updated)}")
+        meta.append(f"更新 {_fmt_time(session.updated, now)}")
     meta.append(f"{_n(session.messages)} 条消息")
     lines.append(" · ".join(meta))
 
@@ -539,13 +663,18 @@ def render_current(
             lines.append(f"按消息内容估算，上下文大约 {_n(estimate)} token")
         return "\n".join(lines)
 
+    last_prices = _resolve_prices(prices, price_for, last.model)
+    last_ratio = _discount(factor, last.at)
+
     lines.append(
         f"上次请求：上下文 {_n(last.ctx)} + 输出 {_n(last.out)} = {_n(last.total)} token"
     )
     lines.append(f"缓存命中 {_n(last.hit)}（{_pct(last.hit, last.ctx)}），未命中 {_n(last.miss)}")
 
-    price_line = f"这一次 {_money(last.cost(prices) * _discount(factor, last.at))}"
-    price_line += f" · 全未命中约 {_money(prices.cost(last.ctx, 0, last.out) * _discount(factor, last.at))}"
+    price_line = f"这一次 {_money(last.cost(last_prices) * last_ratio)}"
+    if last_ratio < 0.999:
+        price_line += f"（谷时 {last_ratio * 10:g} 折）"
+    price_line += f" · 全未命中约 {_money(last_prices.cost(last.ctx, 0, last.out) * last_ratio)}"
     if max_ctx:
         price_line += f" · 上限 {_n(max_ctx)}，用了 {_pct(last.ctx, max_ctx)}"
     lines.append(price_line)
@@ -554,11 +683,16 @@ def render_current(
         lines.append("")
         lines.append(f"最近 {len(recent)} 次")
         for stat in recent:
-            at = stat.at.strftime("%H:%M") if stat.at and stat.at.date() == datetime.now().date() else _fmt_time(stat.at)
-            line = (
-                f"{at}  上下文 {_n(stat.ctx)}  命中 {_pct(stat.hit, stat.ctx)}"
-                f"  输出 {_n(stat.out)}  {_money(stat.cost(prices) * _discount(factor, stat.at))}"
-            )
+            at = stat.at.strftime("%H:%M") if stat.at and stat.at.date() == now.date() else _fmt_time(stat.at, now)
+            if not stat.ok and stat.ctx == 0:
+                line = f"{at}  [{stat.status or '失败'}] 无 token 记录"
+            else:
+                sp = _resolve_prices(prices, price_for, stat.model)
+                sr = _discount(factor, stat.at)
+                line = (
+                    f"{at}  上下文 {_n(stat.ctx)}  命中 {_pct(stat.hit, stat.ctx)}"
+                    f"  输出 {_n(stat.out)}  {_money(stat.cost(sp) * sr)}"
+                )
             if show_model and stat.model:
                 line += f"  {stat.model}"
             lines.append(line)
@@ -603,13 +737,13 @@ def render_help() -> str:
         "\n"
         "/上下文          当前会话：消息条数、上下文 token、命中率、花费\n"
         "/上下文今日      今天一共花了多少、几个请求\n"
-        "/上下文统计      最近几天的花费、命中率、模型分布（默认 7 天）\n"
+        "/上下文统计      最近几天的花费、命中率、模型分布（默认 14 天）\n"
         "/上下文全部      所有会话按最近活动排序\n"
         "/上下文帮助      就是这条\n"
         "\n"
-        "口径：上下文 = 上一次请求的「未命中 + 命中」token；"
-        "花费按插件配置的单价计算（默认 ¥2 / ¥0.04 / ¥8 每百万）。\n"
-        "网页视图在面板侧栏「扩展功能 → 看上下文」，有每日趋势、模型/渠道/时段拆分。"
+        "口径：上下文 = 上一次有效请求的「未命中 + 命中」token；本周按自然周（周一至今）统计；"
+        "花费按插件配置的单价与峰谷规则计算（默认 ¥2 / ¥0.04 / ¥8 每百万）。\n"
+        "网页视图在面板侧栏「扩展功能 → 看上下文」，有每日趋势、模型/渠道/来源/时段拆分。"
     )
 
 
@@ -620,6 +754,7 @@ def build_report(
     *,
     mode: str = "current",
     prices: Prices = Prices(),
+    price_for: PriceResolver | None = None,
     factor: Factor | None = None,
     max_ctx: int = 0,
     recent: int = 3,
@@ -630,7 +765,8 @@ def build_report(
     """一次性入口：打开库、取数据、渲染。插件与命令行都调它。"""
     con = connect(db_path)
     try:
-        sessions = fetch_sessions(con)
+        store_local = _store_is_local(con)
+        sessions = fetch_sessions(con, store_local=store_local)
         if mode == "all":
             return render_all(
                 sessions,
@@ -641,13 +777,15 @@ def build_report(
         session = pick_session(sessions, cid, umo)
         if session is None:
             return "【上下文】还没有任何会话记录。"
-        stats = fetch_recent(con, session.cid, limit=max(recent, 1))
-        if stats:
-            session.last = stats[0]
+        stats = fetch_recent(con, session.cid, limit=max(recent, 1), store_local=store_local)
+        latest_valid = next((s for s in stats if s.ctx > 0), None)
+        if latest_valid is not None:
+            session.last = latest_valid
         return render_current(
             session,
             stats,
             prices=prices,
+            price_for=price_for,
             max_ctx=max_ctx,
             show_model=show_model,
             factor=factor,
