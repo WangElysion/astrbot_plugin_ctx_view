@@ -139,7 +139,26 @@ class CatalogStore:
                 meta = dict(data.get("meta") or {})
                 meta.setdefault("catalog_version", self.builtin_meta().get("catalog_version"))
                 meta["source"] = "local"
-                return {"meta": meta, "entries": list(data["entries"])}
+                entries = list(data["entries"])
+                builtin_aliases = {
+                    schema.entry_key(entry): schema.normalize_aliases(entry.get("aliases"))
+                    for entry in self.builtin().get("entries") or []
+                    if entry.get("aliases")
+                }
+                if builtin_aliases:
+                    merged_entries: list[dict] = []
+                    for entry in entries:
+                        extras = builtin_aliases.get(schema.entry_key(entry))
+                        if extras:
+                            current = list(entry.get("aliases") or [])
+                            seen = {str(item).lower() for item in current}
+                            missing = [alias for alias in extras if alias.lower() not in seen]
+                            if missing:
+                                entry = dict(entry)
+                                entry["aliases"] = current + missing
+                        merged_entries.append(entry)
+                    entries = merged_entries
+                return {"meta": meta, "entries": entries}
             base = self.builtin()
             meta = dict(base.get("meta") or {})
             meta["source"] = "builtin"

@@ -9,7 +9,8 @@
     Concurrency Limit(3) | 2500 | 500
 
 峰谷规则在表格下面的脚注里：峰时 01:00–04:00、06:00–10:00 UTC，周一至周五，
-不含中国法定节假日；其余时间半价。旧模型名（别名）也写在脚注里。
+不含中国法定节假日；其余时间半价。旧模型名（别名）也写在脚注里，
+模型版本行还会派生聚合渠道常用的 ID（如 DeepSeek-V4.1-Flash-1214 → deepseek-v4.1-flash）。
 """
 
 from __future__ import annotations
@@ -91,6 +92,11 @@ class DeepSeekAdapter(BaseAdapter):
 
         peak_rule = _peak_rule(text)
         aliases = _aliases(text)
+        for model, names in _version_aliases(table, models).items():
+            bucket = aliases.setdefault(model, [])
+            for name in names:
+                if name not in bucket:
+                    bucket.append(name)
         result: list[ParsedPrice] = []
         for model in models:
             items = prices[model]
@@ -159,3 +165,25 @@ def _aliases(text: str) -> dict[str, list[str]]:
             if names:
                 found.setdefault("deepseek-flash", []).extend(names)
     return found
+
+
+def _version_aliases(table: list[list[str]], models: list[str]) -> dict[str, list[str]]:
+    """从 MODEL VERSION 行派生模型版本别名（DeepSeek-V4.1-Flash-1214 → deepseek-v4.1-flash）。"""
+    for row in table[1:]:
+        if not row or row[0].strip().upper() != "MODEL VERSION":
+            continue
+        result: dict[str, list[str]] = {}
+        for model, raw in zip(models, row[1:]):
+            alias = _alias_from_version(raw)
+            if alias and alias != model.strip().lower():
+                result.setdefault(model, []).append(alias)
+        return result
+    return {}
+
+
+def _alias_from_version(raw: str) -> str:
+    text = " ".join(str(raw or "").strip().lower().split())
+    if not text:
+        return ""
+    text = text.replace(" ", "-")
+    return re.sub(r"-\d{4}$", "", text)

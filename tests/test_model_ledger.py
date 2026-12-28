@@ -113,6 +113,18 @@ class SchemaTests(unittest.TestCase):
         self.assertTrue(schema.validate_entry(dict(base, currency="XYZ")))
         self.assertTrue(schema.validate_entry(dict(base, prices={"input_miss": 1})))
 
+    def test_builtin_aliases_patch_existing_local_catalog(self):
+        store = make_store()
+        stripped = []
+        for entry in store.builtin()["entries"]:
+            clean = dict(entry)
+            clean["aliases"] = []
+            stripped.append(clean)
+        store.publish(stripped, version="test-builtin-aliases")
+        entries = {schema.entry_key(entry): entry for entry in store.effective()["entries"]}
+        self.assertIn("deepseek-v4.1-flash", entries["deepseek:deepseek-flash"]["aliases"])
+        self.assertIn("gemini-4-argon", entries["google:gemini-4-carbon"]["aliases"])
+
 
 class AdapterTests(unittest.TestCase):
     def parse(self, adapter: str, fixture: str, provider: str):
@@ -131,7 +143,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(flash.prices["input_miss"], {"peak": 0.3, "offpeak": 0.15})
         self.assertEqual(flash.prices["input_hit"], {"peak": 0.006, "offpeak": 0.003})
         self.assertEqual(flash.prices["output"], {"peak": 1.2, "offpeak": 0.6})
-        self.assertEqual(set(flash.aliases), {"deepseek-v4-flash", "deepseek-v4-flash-vision-exp"})
+        self.assertIn("deepseek-v4.1-flash", flash.aliases)
+        self.assertEqual(set(flash.aliases), {"deepseek-v4-flash", "deepseek-v4-flash-vision-exp", "deepseek-v4.1-flash"})
         self.assertEqual(flash.peak_rule["windows"], [["01:00", "04:00"], ["06:00", "10:00"]])
         self.assertEqual(flash.peak_rule["timezone"], "UTC")
         self.assertTrue(flash.peak_rule["exclude_cn_public_holidays"])
@@ -511,6 +524,24 @@ class PriceBookTests(unittest.TestCase):
         self.assertEqual((resolved.status, resolved.match), ("official", "alias"))
         self.assertEqual(resolved.billing_model, "gemini-helium")
 
+    def test_deepseek_version_and_google_deprecated_aliases(self):
+        book = make_book(self.store, self.config)
+        deepseek = book.resolve("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash")
+        self.assertEqual((deepseek.status, deepseek.match), ("official", "alias"))
+        self.assertEqual(deepseek.billing_model, "deepseek-flash")
+        gemini = book.resolve("gemini-4-argon", "google/gemini-4-argon")
+        self.assertEqual((gemini.status, gemini.match), ("official", "alias"))
+        self.assertEqual(gemini.billing_model, "gemini-4-carbon")
+        permissive = PriceBook(
+            self.store.entries(),
+            resolver=ChannelResolver(self.config, load_sources()),
+            require_official_channel=False,
+        )
+        relay = permissive.resolve("deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual((relay.status, relay.match), ("official", "alias"))
+        relay_gemini = permissive.resolve("gemini-4-argon", "startoken/gemini-4-argon")
+        self.assertEqual((relay_gemini.status, relay_gemini.match), ("official", "alias"))
+
 
 class LedgerTests(unittest.TestCase):
     def setUp(self):
@@ -687,6 +718,39 @@ class FetchCacheTests(unittest.TestCase):
         mark_cache_applied(url, cache_dir)
         data = json.loads(cache_file.read_text(encoding="utf-8"))
         self.assertTrue(data.get("applied"))
+
+
+class WebViewEmbeddingTests(unittest.TestCase):
+    def test_model_ledger_is_shadow_dom_tab_inside_context_view(self):
+        metadata = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
+        self.assertIn("name: context", metadata)
+        self.assertNotIn("name: model_ledger", metadata)
+        self.assertFalse((ROOT / "views" / "model_ledger").exists())
+        self.assertFalse((ROOT / "views" / "context" / "model_ledger.html").exists())
+        index = (ROOT / "views" / "context" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="tab-model-btn"', index)
+        self.assertIn('id="model-ledger-root"', index)
+        self.assertIn('id="model-ledger-template"', index)
+        self.assertIn('id="compare-table"', index)
+        self.assertNotIn("model-ledger-frame", index)
+        bridge_pos = index.find("/api/plugin/page/bridge-sdk.js")
+        ledger_pos = index.find("./model_ledger.js")
+        app_pos = index.find("./app.js")
+        self.assertGreaterEqual(bridge_pos, 0)
+        self.assertLess(bridge_pos, ledger_pos)
+        self.assertLess(bridge_pos, app_pos)
+        app = (ROOT / "views" / "context" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('switchTab("model")', app)
+        self.assertNotIn("loadModelFrame", app)
+        self.assertNotIn("ctx-view:model-ledger-height", app)
+        embedded_js = (ROOT / "views" / "context" / "model_ledger.js").read_text(encoding="utf-8")
+        self.assertIn('attachShadow({ mode: "open" })', embedded_js)
+        self.assertIn("modelLedgerTemplate.content.cloneNode(true)", embedded_js)
+        self.assertIn("modelLedgerRoot.querySelectorAll", embedded_js)
+        self.assertNotIn("window.parent.AstrBotPluginView", embedded_js)
+        embedded_css = (ROOT / "views" / "context" / "model_ledger.css").read_text(encoding="utf-8")
+        self.assertIn(":host {", embedded_css)
+        self.assertNotIn("html.model-ledger-embed", embedded_css)
 
 
 def pytest_approx(value):

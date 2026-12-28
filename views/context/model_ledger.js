@@ -1,5 +1,15 @@
 const bridge = window.AstrBotPluginView;
-const el = (id) => document.getElementById(id);
+const modelLedgerHost = document.getElementById("model-ledger-root");
+const modelLedgerTemplate = document.getElementById("model-ledger-template");
+let modelLedgerRoot = document;
+if (modelLedgerHost && modelLedgerTemplate) {
+  const shadow = modelLedgerHost.attachShadow({ mode: "open" });
+  shadow.appendChild(modelLedgerTemplate.content.cloneNode(true));
+  modelLedgerRoot = shadow;
+} else {
+  console.warn("model ledger mount point is missing");
+}
+const el = (id) => modelLedgerRoot.getElementById(id);
 
 const PALETTE = [
   "#4f7cff",
@@ -202,7 +212,7 @@ function applyPreset(preset) {
   }
   el("start-date").value = start;
   el("end-date").value = end;
-  document.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
+  modelLedgerRoot.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
     button.classList.toggle("active", button.dataset.preset === preset);
   });
 }
@@ -884,7 +894,7 @@ async function loadRangeData() {
 
 function switchTab(tab) {
   state.tab = tab;
-  document.querySelectorAll("#tabs .tab").forEach((button) => {
+  modelLedgerRoot.querySelectorAll("#tabs .tab").forEach((button) => {
     button.classList.toggle("active", button.dataset.tab === tab);
   });
   for (const name of ["compare", "trend", "prices", "registry"]) {
@@ -948,7 +958,7 @@ async function importPrices(file) {
 /* ------------------------------------------------------------ 事件 */
 
 function bindEvents() {
-  document.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
+  modelLedgerRoot.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
     button.addEventListener("click", () => {
       applyPreset(button.dataset.preset);
       if (button.dataset.preset !== "custom") loadRangeData();
@@ -957,16 +967,16 @@ function bindEvents() {
   for (const id of ["start-date", "end-date"]) {
     el(id).addEventListener("change", () => {
       state.preset = "custom";
-      document.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
+      modelLedgerRoot.querySelectorAll("#range-presets .seg-btn").forEach((button) => {
         button.classList.toggle("active", button.dataset.preset === "custom");
       });
       loadRangeData();
     });
   }
-  document.querySelectorAll("#basis-switch .seg-btn").forEach((button) => {
+  modelLedgerRoot.querySelectorAll("#basis-switch .seg-btn").forEach((button) => {
     button.addEventListener("click", () => {
       state.basis = button.dataset.basis;
-      document.querySelectorAll("#basis-switch .seg-btn").forEach((item) => {
+      modelLedgerRoot.querySelectorAll("#basis-switch .seg-btn").forEach((item) => {
         item.classList.toggle("active", item === button);
       });
       loadRangeData();
@@ -978,7 +988,7 @@ function bindEvents() {
     if (state.tab === "prices") loadPriceData();
     if (state.tab === "registry") loadRegistryData();
   });
-  document.querySelectorAll("#tabs .tab").forEach((button) => {
+  modelLedgerRoot.querySelectorAll("#tabs .tab").forEach((button) => {
     button.addEventListener("click", () => switchTab(button.dataset.tab));
   });
   el("sort-select").addEventListener("change", (event) => {
@@ -1062,7 +1072,7 @@ function bindEvents() {
 
 async function main() {
   if (!bridge) {
-    el("subtitle").textContent = "没找到 AstrBot 插件页面桥接，请在 AstrBot 面板的「扩展功能 → 模型账本」里打开。";
+    el("subtitle").textContent = "没找到 AstrBot 页面桥接，请重新打开「大肥鱼账本」页面。";
     return;
   }
   try {

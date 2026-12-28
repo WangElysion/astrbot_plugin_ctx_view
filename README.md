@@ -1,7 +1,7 @@
 ﻿<div align="center">
   <img src="./logo.png" alt="大肥鱼账本 Logo" width="128" />
   <h1>大肥鱼账本 · astrbot_plugin_ctx_view</h1>
-  <p><strong>AstrBot 4.30+ 上下文用量、缓存命中率与多模型独立计价账本（v1.5.0）</strong></p>
+  <p><strong>AstrBot 4.30+ 上下文用量、缓存命中率与多模型独立计价账本（v1.5.2）</strong></p>
   <p>纯标准库只读 <code>data_v4.db</code> · 聊天命令 + Web 侧边栏面板 + 可独立复用的统计模块</p>
 </div>
 
@@ -17,7 +17,7 @@
    - **可选预算条**：配置日预算或月预算后自动显示进度条，超过 80% 变黄、100% 变红并显示剩余额度。
    - **会话标签**：左栏列出所有会话（按最近活动排序，支持搜索、查看会话累计花费与命中率）；右侧展示上下文 token 与上限占比、缓存命中比例条、这一次花费及最近 10 次请求明细。
    - **统计标签**：默认按 **今天（24 小时）** 展示费用趋势，支持一键切换 **今天 / 昨天 / 近 7 天 / 近 14 天 / 近 30 天**，或通过 **日历选择器** 自定义起止日期；支持切换花费 / 请求数 / 上下文指标，多日模式下点击柱状图可下钻查看当日详情；附模型 / 调用来源（主对话 vs 各插件） / 渠道拆分、24 小时峰谷时段分布、最近 12 条非 `completed` 请求（含平均 / P50 / P95 延迟）、一键导出 CSV 以及 15 秒可选自动刷新。
-2. **新面板「模型账本」**：AstrBot 面板左侧 **「扩展功能 → 模型账本」**（路由 `/plugin-view/astrbot_plugin_ctx_view/model_ledger`），按 **渠道 + 模型** 独立计价：
+2. **「模型账本」选项卡**：打开 AstrBot 面板左侧 **「扩展功能 → 大肥鱼账本」**，切换到页内顶部的 **「模型账本」** 选项卡（不再单独占用侧栏入口），按 **渠道 + 模型** 独立计价：
    - **模型对比**：请求数（成功/失败）、输入（未命中/命中）、输出、缓存命中率、费用、费用占比、单次平均费用、平均/P50/P95 延迟、最近调用、价格状态与来源；点击模型行下钻到请求明细；
    - **费用趋势**：按天按模型堆叠柱状图（分币种查看，不把 USD 与 CNY 直接相加）；
    - **价格中心**：官方来源同步状态、待确认的新模型/调价、手工价与锁定、当前目录、版本与回滚、目录导入导出；
@@ -40,7 +40,7 @@
 - 官方调价默认进入「待确认」，不会覆盖手工价；手工价可以锁定；
 - 原始 Token 数据与价格分离：改价格不改历史请求，面板展示「按请求发生时生效的价格」。
 
-> 旧的 `/上下文统计`、`/上下文` 和「大肥鱼账本」页面保持原口径（全局默认单价 / 旧的全局峰谷规则）用于兼容对账，**不会** 随 1.5.0 改成按模型计价；要按模型看费用请用 `/模型账本` 与「模型账本」页面。
+> 旧的 `/上下文统计`、`/上下文` 和「大肥鱼账本」页面保持原口径（全局默认单价 / 旧的全局峰谷规则）用于兼容对账，**不会** 随 1.5.0 改成按模型计价；要按模型看费用请用 `/模型账本` 与「大肥鱼账本 → 模型账本」选项卡。
 
 ### 价格状态
 
@@ -73,10 +73,10 @@
 
 | 厂商 | 模型 | 币种 | 说明 |
 | --- | --- | --- | --- |
-| DeepSeek | `deepseek-flash`（别名 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`）、`deepseek-v4-pro` | USD | 峰谷价：UTC 周一至周五 01:00–04:00 / 06:00–10:00 为峰时，其余（含周末、中国法定节假日）谷时 |
+| DeepSeek | `deepseek-flash`（别名 `deepseek-v4-flash`、`deepseek-v4.1-flash`、`deepseek-v4-flash-vision-exp`；官方版本 `DeepSeek-V4.1-Flash-1214` 按 Flash 价计费）、`deepseek-v4-pro` | USD | 峰谷价：UTC 周一至周五 01:00–04:00 / 06:00–10:00 为峰时，其余（含周末、中国法定节假日）谷时 |
 | Kimi / Moonshot | `kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3`、`kimi-k3.2-flash` | CNY | 含缓存命中与 5min / 1h 缓存写入；`kimi-k3.2-flash` 官方页注明暂未上线 API |
 | 智谱 GLM | `glm-5.4`、`glm-5.3`、`glm-5.3-flash`、`glm-5.3-flashx`、`glm-5.2` | CNY | 含缓存命中；缓存存储「限时免费」不入库 |
-| Google Gemini | `gemini-3.8-flash`、`gemini-helium`（别名 `gemini-4-helium`）、`gemini-4-hydrogen`、`gemini-4-carbon`、`gemini-4-neon` | USD | `gemini-3.8-flash` 有 2027-01-01 起的 `next_prices` |
+| Google Gemini | `gemini-3.8-flash`、`gemini-helium`（别名 `gemini-4-helium`）、`gemini-4-hydrogen`、`gemini-4-carbon`（别名 `gemini-4-argon`；Argon 已弃用并路由至 Carbon）、`gemini-4-neon` | USD | `gemini-3.8-flash` 有 2027-01-01 起的 `next_prices` |
 
 **每日同步**：`sources.json` 目前启用 4 个官方来源（DeepSeek、Kimi、智谱、Google），适配器分别是 `vendor_deepseek`、`vendor_kimi`、`generic_document`、`vendor_google`。同步流程：
 
@@ -233,7 +233,7 @@ kimi-k3                 7 次      ¥1.27  命中 72.8%  官方价
 
 ### 方式一：上传 `.zip` 安装包（推荐）
 
-在 AstrBot 面板进入 **「插件 → 安装插件 → 上传文件」**，选择打包好的 `astrbot_plugin_ctx_view-v1.5.0.zip` 上传即可；面板会自动识别顶层目录并加载。
+在 AstrBot 面板进入 **「插件 → 安装插件 → 上传文件」**，选择打包好的 `astrbot_plugin_ctx_view-v1.5.2.zip` 上传即可；面板会自动识别顶层目录并加载。
 
 ### 方式二：Git 克隆 / 手动拷贝
 
@@ -325,17 +325,15 @@ astrbot_plugin_ctx_view/
 │       ├── generic_table.py   # 通用 HTML 表格（待启用来源）
 │       └── structured_json.py # 官方 JSON（带字段映射）
 ├── tests/
-│   ├── test_model_ledger.py   # 39 个离线测试（unittest / pytest 均可跑）
+│   ├── test_model_ledger.py   # 42 个离线测试（unittest / pytest 均可跑）
 │   └── fixtures/              # 2026-12-27 抓取的官方页面样本（DeepSeek/Kimi/智谱/Google）
 └── views/
-    ├── model_ledger/        # 模型账本页面（对比 / 趋势 / 价格中心 / 来源与识别）
-    │   ├── index.html
-    │   ├── style.css
-    │   └── app.js
-    └── context/             # 大肥鱼账本页面（旧）
-        ├── index.html
+    └── context/             # 大肥鱼账本页面（含页内模型账本选项卡）
+        ├── index.html       # 主页面 + <template> 模型账本标记
         ├── style.css
-        └── app.js
+        ├── app.js
+        ├── model_ledger.css # Shadow DOM 内样式（:host）
+        └── model_ledger.js  # 挂载 Shadow DOM 并加载模型账本数据
 ```
 
 ### 独立脚本调用示例
@@ -378,6 +376,8 @@ const rows = await bridge.apiGet("models/compare", { start, end });
 await bridge.apiPost("prices/sync", {});
 ```
 
+模型账本标记现在内联在 `views/context/index.html` 的 `<template id="model-ledger-template">` 中，由 `model_ledger.js` 挂载到 `#model-ledger-root` 的 Shadow DOM，样式与 ID 不污染大肥鱼账本；它直接使用同一页面的 `window.AstrBotPluginView`。AstrBot 仪表盘会用不带 `allow-same-origin` 的 sandbox iframe 加载插件页面，嵌套 iframe 无法访问父页桥接，所以这里没有使用 iframe。另注意：AstrBot 的插件页面服务只会在 HTML 完全不含 `/api/plugin/page/bridge-sdk.js` 时把 SDK 追加到 `</body>` 前（晚于前面的脚本）；页面若直接调用 `window.AstrBotPluginView`，必须像 `views/context/index.html` 一样把 bridge SDK 放在自己的脚本之前。
+
 后端注册路径（`main.py`）：
 
 ```python
@@ -397,7 +397,7 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 离线测试使用 `tests/fixtures/` 里 2026-12-27 抓取的官方定价页（DeepSeek / Kimi / 智谱 / Google）和一个按 `chat_request_stats` 结构造的小数据库，不联网、不需要 API Key，覆盖：
 
 - 价格 Schema 校验与单位归一；内置目录全部条目通过校验；
-- 4 个适配器的解析结果（峰谷、缓存写入、别名、Google 促销价生效时间、智谱 Markdown 表格）；
+- 4 个适配器的解析结果（峰谷、缓存写入、别名、DeepSeek 模型版本派生别名、Google 促销价生效时间、智谱 Markdown 表格）；
 - 同步：首次发布、内容不变不发布、调价进候选、自动填充开关、阈值、来源失败回退、抓取卡住时的硬超时、模型下线标记、手工价不被覆盖、版本回滚；
 - 计价：官方精确/别名匹配、峰谷与原价口径、节假日、第三方参考价、未知渠道待确认、默认价显式开关、下次调价生效、空模型名；
 - 聚合：模型+渠道分组、未计价不计入总费用、覆盖率、趋势、明细分页、补价队列、CSV。
@@ -412,9 +412,10 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 - 官方价格同步只覆盖 `sources.json` 中启用的 4 个来源；其余厂商待补专用适配器后启用。新模型如果不在内置快照里，要等到下一次同步或手工填价后才有价格。
 - 峰谷规则以官方页面为准；中国法定节假日与调休需要手动维护 `peak_holidays` / `peak_workdays`。带「X 起生效」的促销价按 UTC 零点切换，官方若按当地时间零点切换会有小时级误差。
 - 内置快照是 2026-12-27 的抓取结果，价格会变；请保持 `official_price_sync_enabled=true`，并在面板「价格中心」确认调价。
+- 部分网络环境无法直连 `ai.google.dev` 时，Google 价格来源会连续超时并在 3 次失败后暂停自动同步，Gemini 行显示「可能过期」；内置迁移别名仍会叠加在有效目录上（如 `gemini-4-argon` → `gemini-4-carbon`），恢复网络后在价格中心点「立即同步」即可刷新价格。
 - AstrBot 请求表没有缓存写入、推理输出、按次计费等字段，这些计费项只进价格目录、不计入第一版费用；面板会显示但不参与计算。
 - 汇率不自动同步，需手动配置 `usd_cny_rate`；面板明确标注「按请求发生时的价格估算」。
-- 官方 API 之外的渠道（第三方中转、自建反代、本地模型）不会自动套官方价；同名模型的第三方价格需要用户手工填价，或点「按官方参考价估算」生成手工价。
+- 官方 API 之外的渠道（第三方中转、自建反代、本地模型）默认不会自动套官方价；若在配置里开启 `official_price_allow_unverified_channel=true`，会按同名官方价估算并在识别里注明渠道不是官方 API。同名模型的第三方价格也可以手工填价，或点「按官方参考价估算」生成手工价。
 - 旧的 `/上下文*` 命令与「大肥鱼账本」页面仍是全局默认价口径，与模型账本口径不同；模型账本是唯一按模型独立计价的入口。
 - 第一版没有 `on_llm_response` 主动补录：如果请求表缺模型名/Token，只会显示「未识别」，不会另建账本。
 
@@ -422,6 +423,13 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 
 ## 更新日志
 
+- **v1.5.2**
+  - 修复聚合渠道模型名未计价：DeepSeek 适配器从官方页 `MODEL VERSION` 行派生 `deepseek-v4.1-flash` 别名（映射到 `deepseek-flash`），内置目录也补入该别名；`gemini-4-argon` 作为 `gemini-4-carbon` 的弃用迁移别名加入内置目录。
+  - 有效目录会叠加内置目录已有的别名，本地目录尚未同步到新模型或解析器未输出的别名也能匹配；补充对应的 Schema、适配器与计价回归测试，离线测试 42 个。
+  - 补充第三方渠道 `official_price_allow_unverified_channel` 的实际行为说明与 Google 价格来源超时暂停说明。
+- **v1.5.1**
+  - 修复「模型账本」独立页桥接未加载（bridge SDK 被注入在 `app.js` 之后）的问题；将模型账本并入「大肥鱼账本」页面作为页内「模型账本」选项卡，移除侧栏独立入口；使用 Shadow DOM 隔离样式与 ID，避免 AstrBot 仪表盘 sandbox iframe 下嵌套 iframe 无法访问桥接的问题。
+  - 新增 Web 视图嵌入回归测试；离线测试 40 个。
 - **v1.5.0**
   - 新增 **模型账本**（`模型 + 渠道` 独立计价）：未匹配到价格的模型显示「待计价」，不再套全局默认价；新增 `/模型账本`、`/模型价格`、`/模型未计价`、`/模型识别` 命令与「模型账本」面板（模型对比、费用趋势、单模型下钻、价格中心、来源与识别）。
   - 新增渠道识别：读取 AstrBot 的 provider source `api_base`，只有官方主机才自动套官方价；第三方中转只给参考价，可一键按官方参考价估算。
