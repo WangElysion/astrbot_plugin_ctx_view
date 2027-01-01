@@ -430,6 +430,22 @@ class ChinaHolidayTests(unittest.TestCase):
         self.assertEqual(entry["holidays"], ["2027-01-01"])
         self.assertEqual(entry["workdays"], ["2027-01-31"])
 
+    def test_parse_timor_fallback_payload(self):
+        payload = {
+            "code": 0,
+            "holiday": {
+                "01-01": {"holiday": True, "name": "元旦", "date": "2027-01-01"},
+                "01-31": {"holiday": False, "name": "春节前补班", "date": "2027-01-31"},
+            },
+        }
+        entry = cn_holidays.parse_year(payload, 2027)
+        self.assertEqual(entry["holidays"], ["2027-01-01"])
+        self.assertEqual(entry["workdays"], ["2027-01-31"])
+
+    def test_timor_empty_holiday_means_unpublished(self):
+        with self.assertRaises(cn_holidays.YearNotPublished):
+            cn_holidays.parse_year({"code": 0, "holiday": {}}, 2028)
+
     def test_synced_year_overrides_builtin_but_keeps_other_years(self):
         store = cn_holidays.HolidayStore(self.tmp)
         payload = {
@@ -456,10 +472,10 @@ class ChinaHolidayTests(unittest.TestCase):
 
         def fetcher(url, *, timeout, retries, cache_dir=None):
             calls.append(url)
-            if "/2028.json" in url:
+            if "2028" in url:
                 # holiday-cn 对尚未公布的年份会放一个 days 为空的占位文件
                 return json.dumps({"year": 2028, "papers": [], "days": []}), {"status": 200}
-            if "/2029.json" in url:
+            if "2029" in url:
                 raise cn_holidays.YearNotPublished("HTTP 404")
             if url.startswith("https://raw.githubusercontent.com/"):
                 raise RuntimeError("network down")

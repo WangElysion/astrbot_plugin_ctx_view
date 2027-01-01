@@ -163,7 +163,7 @@
   "cn_holidays_enabled": {
     "type": "bool",
     "description": "自动维护中国法定节假日表",
-    "hint": "内置 2024–2027 年国务院放假安排快照，并每日从 holiday-cn（自动抓取国务院公告）同步当年与次年；取不到网络时继续用快照。开启后旧峰谷规则和 DeepSeek 等官方峰谷规则都会自动排除法定节假日",
+    "hint": "内置 2024–2027 年国务院放假安排快照，并每日从 holiday-cn（自动抓取国务院公告）同步当年与次年，GitHub 镜像不可达时回退 timor.tech；取不到网络时继续用快照。开启后旧峰谷规则和 DeepSeek 等官方峰谷规则都会自动排除法定节假日",
     "default": true
   },
   "cn_holidays_sync_enabled": {
@@ -175,7 +175,7 @@
   "cn_holidays_url_template": {
     "type": "text",
     "description": "节假日表来源地址模板（可选）",
-    "hint": "留空使用内置的 holiday-cn 两个镜像；自定义时用 {year} 占位，例如 https://example.com/holidays/{year}.json。JSON 需为 holiday-cn 的按年格式（year / papers / days）",
+    "hint": "留空依次尝试 holiday-cn 两个 GitHub 镜像与 timor.tech 免费接口；自定义时用 {year} 占位，例如 https://example.com/holidays/{year}.json。JSON 需为 holiday-cn 的按年格式（year / papers / days）或 timor.tech 的 holiday 格式",
     "default": ""
   },
   "offpeak_discount": {

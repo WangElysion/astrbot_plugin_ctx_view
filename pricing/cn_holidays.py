@@ -2,8 +2,9 @@
 
 holiday-cn 每天抓取国务院办公厅的放假通知，按年发布 JSON（``days[].isOffDay``
 为 true 是放假，false 是调休上班）。插件内置最近几年的快照做离线兜底，后台
-每天同步当年和次年；同步失败时保留内置快照和上一版文件。手工配置的
-``peak_holidays`` / ``peak_workdays`` 由调用方叠加，不在这里处理。
+每天同步当年和次年；GitHub 镜像不可达时回退到 timor.tech 的免费节假日 API
+（同口径，已与 holiday-cn 数据核对），仍失败则保留内置快照和上一版文件。
+手工配置的 ``peak_holidays`` / ``peak_workdays`` 由调用方叠加，不在这里处理。
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ SOURCE = "https://github.com/NateScarlet/holiday-cn"
 MIRRORS = (
     "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json",
     "https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json",
+    # 国内网络访问 GitHub 镜像不稳定时兜底；数据与 holiday-cn 同为国务院公告口径
+    "https://timor.tech/api/holiday/year/{year}/",
 )
 USER_AGENT = "astrbot-plugin-ctx-view/1.5 (+https://github.com/kkbeee/astrbot_plugin_ctx_view)"
 BUILTIN_FILE = Path(__file__).with_name("cn_holidays.json")
@@ -64,10 +67,34 @@ def _http_fetch(url: str, *, timeout: float, retries: int, cache_dir: Path | Non
     raise RuntimeError(f"抓取失败：{type(last).__name__}: {last}")
 
 
+def _from_timor(payload: dict, year: int | None) -> dict:
+    """timor.tech 免费节假日 API：{"code":0,"holiday":{"01-01":{...}}}；空对象表示未发布。"""
+    code = payload.get("code", 0)
+    if code not in (0, "0", None):
+        raise ValueError(f"节假日接口返回错误：{code}")
+    converted = []
+    for key, item in (payload.get("holiday") or {}).items():
+        if not isinstance(item, dict):
+            continue
+        date_text = str(item.get("date") or "").strip()
+        if not date_text:
+            date_text = f"{year or payload.get('year') or ''}-{str(key)[:5]}"
+        converted.append(
+            {
+                "name": str(item.get("name") or ""),
+                "date": date_text,
+                "isOffDay": bool(item.get("holiday")),
+            }
+        )
+    return {"year": year or payload.get("year"), "papers": [], "days": converted}
+
+
 def parse_year(payload: Any, year: int | None = None) -> dict:
-    """把 holiday-cn 的单年 JSON 规整成 {year, papers, days, holidays, workdays}。"""
+    """把 holiday-cn / timor.tech 的单年数据规整成 {year, papers, days, holidays, workdays}。"""
     if not isinstance(payload, dict):
         raise ValueError("节假日数据必须是对象")
+    if "days" not in payload and isinstance(payload.get("holiday"), dict):
+        payload = _from_timor(payload, year)
     raw_days = payload.get("days")
     if raw_days is None or not isinstance(raw_days, list):
         raise ValueError("节假日数据缺少 days")

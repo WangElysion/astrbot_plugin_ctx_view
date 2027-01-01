@@ -233,7 +233,7 @@ kimi-k3                 7 次      ¥1.27  命中 72.8%  官方价
 
 ### 中国法定节假日表（v1.5.3）
 
-- 数据源是 [holiday-cn](https://github.com/NateScarlet/holiday-cn)：它每天抓取国务院办公厅的放假通知，按年提供 JSON（`days[].isOffDay` 为 `true` 是放假，`false` 是调休上班），并带公告链接。
+- 数据源是 [holiday-cn](https://github.com/NateScarlet/holiday-cn)：它每天抓取国务院办公厅的放假通知，按年提供 JSON（`days[].isOffDay` 为 `true` 是放假，`false` 是调休上班），并带公告链接。GitHub 镜像不可达时回退到 [timor.tech](https://timor.tech/api/holiday) 的免费节假日 API（同口径，2027 年数据已与 holiday-cn 核对一致）。
 - 插件内置 2024–2027 年的快照（`pricing/cn_holidays.json`）；后台每天同步当年与次年，写入插件数据目录的 `cn_holidays/<年>.json`，同步文件优先于内置快照。国务院尚未发布次年安排时记为「未发布」，不会清掉已有数据；网络失败时继续用上一版。
 - 自动表只提供日期清单：旧峰谷规则用「法定节假日 + 调休上班日」，DeepSeek 等带 `exclude_cn_public_holidays` 的官方规则只用法定节假日、仍按周一至周五判断——**周末即使是调休补班日，DeepSeek 也按谷时**。
 - `peak_holidays` / `peak_workdays` 是手工叠加项：填了就会叠加在自动表上（临时调整用）。自动表可在配置里用 `cn_holidays_enabled` 关闭，用 `cn_holidays_url_template` 换成自己的镜像。
@@ -298,7 +298,7 @@ git clone https://github.com/kkbeee/astrbot_plugin_ctx_view.git
 | `peak_workdays` | 空 | 手工补充的调休上班日（按工作日计价），逗号分隔 `YYYY-MM-DD`；只影响旧的全局峰谷规则，DeepSeek 官方规则周末一律谷时 |
 | `cn_holidays_enabled` | `true` | 自动使用中国法定节假日表（内置快照 + 每日同步） |
 | `cn_holidays_sync_enabled` | `true` | 每天从 holiday-cn 同步当年与次年的放假安排 |
-| `cn_holidays_url_template` | 空 | 自定义按年 JSON 地址模板（`{year}` 占位）；留空用 holiday-cn 的两个镜像 |
+| `cn_holidays_url_template` | 空 | 自定义按年 JSON 地址模板（`{year}` 占位）；留空用 holiday-cn 两个镜像 + timor.tech 兜底 |
 | `offpeak_discount` | `0.5` | 谷时折扣系数（`0.5` 即五折） |
 | `stats_days` | `14` | 统计页、模型账本默认天数与 `/上下文统计` 默认展示天数（1–90） |
 | `recent_count` | `3` | 聊天命令里显示最近几次请求 |
@@ -342,7 +342,7 @@ astrbot_plugin_ctx_view/
 │       ├── generic_table.py   # 通用 HTML 表格（待启用来源）
 │       └── structured_json.py # 官方 JSON（带字段映射）
 ├── tests/
-│   ├── test_model_ledger.py   # 48 个离线测试（unittest / pytest 均可跑）
+│   ├── test_model_ledger.py   # 50 个离线测试（unittest / pytest 均可跑）
 │   └── fixtures/              # 2026-12-27 抓取的官方页面样本（DeepSeek/Kimi/智谱/Google）
 └── views/
     └── context/             # 大肥鱼账本页面（含页内模型账本选项卡）
@@ -442,10 +442,10 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 ## 更新日志
 
 - **v1.5.3**
-  - 峰谷计价自动维护中国法定节假日表：内置 2024–2027 年国务院放假安排快照（`pricing/cn_holidays.json`），后台每天从 holiday-cn 同步当年与次年（失败继续用内置快照，次年未发布时记为未发布）。
+  - 峰谷计价自动维护中国法定节假日表：内置 2024–2027 年国务院放假安排快照（`pricing/cn_holidays.json`），后台每天从 holiday-cn 同步当年与次年（GitHub 镜像不可达时回退 timor.tech；失败继续用内置快照，次年未发布时记为未发布）。
   - DeepSeek 等官方峰谷规则自动排除法定节假日；周末（包括调休补班日）一律谷时，不再受 `peak_workdays` 影响（`peak_workdays` 只用于旧的全局峰谷规则）。
   - 新增 `/模型价格 节假日`、`/模型价格 节假日 同步`，`/模型价格 同步` 会顺带同步节假日表；新增配置 `cn_holidays_enabled`、`cn_holidays_sync_enabled`、`cn_holidays_url_template`。
-  - 离线测试 48 个（新增节假日表解析、同步回退、内置快照与 DeepSeek 峰谷回归测试）。
+  - 离线测试 50 个（新增节假日表解析、timor 回退格式、同步回退、内置快照与 DeepSeek 峰谷回归测试）。
 - **v1.5.2**
   - 修复聚合渠道模型名未计价：DeepSeek 适配器从官方页 `MODEL VERSION` 行派生 `deepseek-v4.1-flash` 别名（映射到 `deepseek-flash`），内置目录也补入该别名；`gemini-4-argon` 作为 `gemini-4-carbon` 的弃用迁移别名加入内置目录。
   - 有效目录会叠加内置目录已有的别名，本地目录尚未同步到新模型或解析器未输出的别名也能匹配；补充对应的 Schema、适配器与计价回归测试，离线测试 42 个。
