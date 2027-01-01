@@ -150,14 +150,32 @@
   },
   "peak_holidays": {
     "type": "text",
-    "description": "法定节假日（整天按谷时）",
-    "hint": "逗号分隔的 YYYY-MM-DD，例如 2027-01-01,2027-01-02；留空表示只按星期判断。模型账本里标注 exclude_cn_public_holidays 的官方峰谷规则也会用这份清单排除节假日，请按国务院公告手动维护",
-    "default": "2027-01-01,2027-01-02,2027-01-03"
+    "description": "法定节假日（手工补充，整天按谷时）",
+    "hint": "逗号分隔的 YYYY-MM-DD。默认留空：2024 年起的放假安排由自动节假日表维护，这里填的日期会叠加在自动表上（临时调整用）。模型账本里标注 exclude_cn_public_holidays 的官方峰谷规则也会排除这里的日期",
+    "default": ""
   },
   "peak_workdays": {
     "type": "text",
-    "description": "调休上班日（按工作日计价）",
-    "hint": "逗号分隔的 YYYY-MM-DD；用来覆盖落在周末的补班日",
+    "description": "调休上班日（手工补充，按工作日计价）",
+    "hint": "逗号分隔的 YYYY-MM-DD；只用于旧的全局峰谷规则。自动节假日表已包含调休上班日；DeepSeek 官方规则按周一至周五（不含法定节假日）判断，周末补班也按谷时，不受这份清单影响",
+    "default": ""
+  },
+  "cn_holidays_enabled": {
+    "type": "bool",
+    "description": "自动维护中国法定节假日表",
+    "hint": "内置 2024–2027 年国务院放假安排快照，并每日从 holiday-cn（自动抓取国务院公告）同步当年与次年；取不到网络时继续用快照。开启后旧峰谷规则和 DeepSeek 等官方峰谷规则都会自动排除法定节假日",
+    "default": true
+  },
+  "cn_holidays_sync_enabled": {
+    "type": "bool",
+    "description": "每日同步节假日表",
+    "hint": "每天抓取当年和次年的放假安排；国务院还没发布次年安排时记为未发布，不影响已有数据",
+    "default": true
+  },
+  "cn_holidays_url_template": {
+    "type": "text",
+    "description": "节假日表来源地址模板（可选）",
+    "hint": "留空使用内置的 holiday-cn 两个镜像；自定义时用 {year} 占位，例如 https://example.com/holidays/{year}.json。JSON 需为 holiday-cn 的按年格式（year / papers / days）",
     "default": ""
   },
   "offpeak_discount": {

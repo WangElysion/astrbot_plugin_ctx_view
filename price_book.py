@@ -135,9 +135,12 @@ def is_peak(
     rule: dict | None,
     at: datetime | None,
     holidays: tuple[str, ...] | list[str] = (),
-    workdays: tuple[str, ...] | list[str] = (),
 ) -> bool:
-    """按规则判断请求时刻是否峰时；时间未知时按峰时（不趁机打折）。"""
+    """按规则判断请求时刻是否峰时；时间未知时按峰时（不趁机打折）。
+
+    只认规则自带的 ``workdays``：调休补班不改变官方规则的星期判断
+    （DeepSeek 官方口径是周一至周五，周末补班也照样算谷时）。
+    """
     if not rule or not rule.get("windows"):
         return False
     if at is None:
@@ -149,7 +152,7 @@ def is_peak(
     day = local.date()
     day_text = day.isoformat()
     rule_workdays = {str(day) for day in rule.get("workdays") or []}
-    if day_text in rule_workdays or day_text in set(workdays or ()):
+    if day_text in rule_workdays:
         is_workday = True
     else:
         rule_holidays = {str(day) for day in rule.get("holidays") or []}
@@ -207,7 +210,6 @@ class PriceBook:
         allow_default: bool = False,
         legacy_factor: Callable[[datetime | None], float] | None = None,
         holidays: tuple[str, ...] | list[str] = (),
-        workdays: tuple[str, ...] | list[str] = (),
         display_currency: str = "CNY",
         usd_cny_rate: float | None = None,
         require_official_channel: bool = True,
@@ -222,7 +224,6 @@ class PriceBook:
         self.allow_default = bool(allow_default)
         self.legacy_factor = legacy_factor
         self.holidays = tuple(str(day) for day in (holidays or ()) if str(day).strip())
-        self.workdays = tuple(str(day) for day in (workdays or ()) if str(day).strip())
         self.display_currency = str(display_currency or "CNY").upper()
         self.usd_cny_rate = float(usd_cny_rate) if usd_cny_rate else None
         self.require_official_channel = bool(require_official_channel)
@@ -494,7 +495,7 @@ class PriceBook:
             return "standard"
         if at is None:
             return "peak"
-        return "peak" if is_peak(rule, at, self.holidays, self.workdays) else "offpeak"
+        return "peak" if is_peak(rule, at, self.holidays) else "offpeak"
 
     def _effective_prices(self, resolved: ResolvedPrice, at: datetime | None):
         if resolved.next_prices and resolved.effective_at:

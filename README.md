@@ -1,7 +1,7 @@
-﻿<div align="center">
+<div align="center">
   <img src="./logo.png" alt="大肥鱼账本 Logo" width="128" />
   <h1>大肥鱼账本 · astrbot_plugin_ctx_view</h1>
-  <p><strong>AstrBot 4.30+ 上下文用量、缓存命中率与多模型独立计价账本（v1.5.2）</strong></p>
+  <p><strong>AstrBot 4.30+ 上下文用量、缓存命中率与多模型独立计价账本（v1.5.3）</strong></p>
   <p>纯标准库只读 <code>data_v4.db</code> · 聊天命令 + Web 侧边栏面板 + 可独立复用的统计模块</p>
 </div>
 
@@ -22,7 +22,7 @@
    - **费用趋势**：按天按模型堆叠柱状图（分币种查看，不把 USD 与 CNY 直接相加）；
    - **价格中心**：官方来源同步状态、待确认的新模型/调价、手工价与锁定、当前目录、版本与回滚、目录导入导出；
    - **来源与识别**：模型 → 渠道主机 → 是否官方 API → 匹配状态 → 价目来源；第三方中转的模型可以一键「按官方参考价估算」（生成一条手工价，必须由用户主动点击）。
-3. **聊天命令**：`/上下文`、`/上下文今日`、`/上下文统计`、`/上下文全部`、`/上下文帮助`，纯文本输出，QQ 端展示不走样；命令 `yield` 回复后自动调用 `event.stop_event()` 阻断事件继续传播，避免误触发大模型回复或语音合成插件。1.5.0 新增 `/模型账本`、`/模型价格`、`/模型未计价`、`/模型识别`。
+3. **聊天命令**：`/上下文`、`/上下文今日`、`/上下文统计`、`/上下文全部`、`/上下文帮助`，纯文本输出，QQ 端展示不走样；命令 `yield` 回复后自动调用 `event.stop_event()` 阻断事件继续传播，避免误触发大模型回复或语音合成插件。1.5.0 新增 `/模型账本`、`/模型价格`、`/模型未计价`、`/模型识别`；1.5.3 起 `/模型价格 节假日` 查看或同步自动维护的中国法定节假日表。
 4. **纯标准库脚本复用**：`ctx_core.py` 与 `ctx_stats.py` 不依赖 `astrbot`，可直接 `import` 用于离线分析或自定义脚本。模型账本的核心模块（`pricing/`、`price_book.py`、`model_stats.py`、`model_registry.py`）同样不依赖 `astrbot`，只用标准库。
 
 ---
@@ -110,6 +110,8 @@ manual_prices.json      手工价与锁定
 sync_status.json        各官方来源的最近同步状态
 pending_models.json     补价队列
 price_cache/            官方页面抓取缓存（哈希/ETag/Last-Modified）
+cn_holidays/<年>.json   同步下来的国务院放假安排（覆盖内置快照）
+cn_holidays/status.json 节假日表最近同步状态
 ```
 
 价格记录格式（一条目录记录）：
@@ -139,7 +141,7 @@ price_cache/            官方页面抓取缓存（哈希/ETag/Last-Modified）
 
 - `prices` 的计费项：`input_miss`、`input_hit`、`output` 参与计费；`cache_write_5m`、`cache_write_1h`、`reasoning_output`、`request` 只进目录（AstrBot 请求表没有对应用量字段，不计入费用，面板会显示但不参与计算）。
 - `next_prices` + `effective_at`：官方页里的「X 起涨价」，到时间自动切换，不需要重新同步。
-- 峰谷规则支持时区、峰时窗口、适用星期、`holidays` / `workdays`（全部手写进规则）以及 `exclude_cn_public_holidays`（用插件配置的 `peak_holidays` 排除中国法定节假日）。
+- 峰谷规则支持时区、峰时窗口、适用星期、`holidays` / `workdays`（全部手写进规则）以及 `exclude_cn_public_holidays`（用自动节假日表 + 手工 `peak_holidays` 排除中国法定节假日）。模型账本按官方规则判断，通用的 `peak_workdays`（调休上班日）只影响旧的全局峰谷规则：DeepSeek 等官方口径按周一至周五，周末补班也按谷时。
 - 官方站点写非洲时区的以原页为准；日期按 UTC 零点解析，属于近似。
 
 ### 价格优先级
@@ -162,8 +164,10 @@ price_cache/            官方页面抓取缓存（哈希/ETag/Last-Modified）
 | `/模型账本 今日` / `昨日` / `本周` / `近7天` / `近30天` / `本月` / `累计` | 指定时间范围 |
 | `/模型账本 <模型名>` | 单模型明细（支持名称片段；没有调用记录但目录里有也会列出来） |
 | `/模型价格` | 价格目录版本、待确认数、待补价数、各来源最近同步状态 |
-| `/模型价格 同步` | 异步触发一次官方价格检查（不阻塞消息） |
+| `/模型价格 同步` | 异步触发一次官方价格检查与节假日表同步（不阻塞消息） |
 | `/模型价格 待确认` | 列出待确认的调价/新模型 |
+| `/模型价格 节假日` | 中国法定节假日表：各年放假/调休天数、内置或已同步、最近同步状态 |
+| `/模型价格 节假日 同步` | 只同步节假日表（当年与次年） |
 | `/模型未计价` | 列出还没计价的模型、请求量与原因 |
 | `/模型识别` | 各渠道主机是否为官方、模型匹配/计价状态、识别覆盖率与自动计价覆盖率 |
 
@@ -193,7 +197,7 @@ POST prices/lock      prices/import     prices/rollback
 | `/上下文全部` | `全部上下文`、`所有上下文`、`ctxall` | 列出所有会话（按最近活动排序） |
 | `/上下文帮助` | `ctxhelp` | 查看命令用法说明 |
 | `/模型账本` | `model_ledger`、`ledger` | 按模型独立计价的多模型账本（见上） |
-| `/模型价格` | `model_price`、`modelprice` | 官方价格目录状态；`同步` / `待确认` 子命令 |
+| `/模型价格` | `model_price`、`modelprice` | 官方价格目录状态；`同步` / `待确认` / `节假日` 子命令 |
 | `/模型未计价` | `model_unpriced` | 还没计价的模型与原因 |
 | `/模型识别` | `model_registry` | 渠道识别与官方价匹配情况 |
 
@@ -224,8 +228,16 @@ kimi-k3                 7 次      ¥1.27  命中 72.8%  官方价
 - **官方峰谷 vs 原价上限**（旧口径）：
   - 默认走 **官方 API 口径**（`billing_mode = official`）：东八区周一至周五（不含法定节假日）`09:00–12:00`、`14:00–18:00` 为峰时（原价），其余时段（午休、夜间、周末及法定节假日全天）乘 `offpeak_discount`（默认 `0.5`，即五折）。
   - 顶栏可随时切到 **「原价上限」**（`list`）不套折扣估算上限，两个口径的差额即谷时折扣节省金额。
-- **模型账本口径**：每条请求按 (模型, 渠道) 解析价格后现算；有官方分时规则（如 DeepSeek）就用目录里的规则（UTC 窗口、星期、节假日），没有规则的模型按 `standard` 价；手工价 / 默认价没有分时规则时仍套用旧的全局峰谷规则；`list` 口径一律用峰价 / 标准价不打折。汇率只在 `usd_cny_rate > 0` 时用于总览折算，否则分币种汇总。
+- **模型账本口径**：每条请求按 (模型, 渠道) 解析价格后现算；有官方分时规则（如 DeepSeek）就用目录里的规则（UTC 窗口、星期、节假日），没有规则的模型按 `standard` 价；手工价 / 默认价没有分时规则时仍套用旧的全局峰谷规则；`list` 口径一律用峰价 / 标准价不打折。汇率只在 `usd_cny_rate > 0` 时用于总览折算，否则分币种汇总。DeepSeek 的官方规则按 UTC 周一至周五（不含中国法定节假日），**周末（包括调休补班日）一律谷时**；`peak_workdays` 只用于旧的全局峰谷规则。
 - 费用均为按 token 单价估算，不含平台赠送、余额抵扣或特殊计费，实际扣费请以服务商账单为准。
+
+### 中国法定节假日表（v1.5.3）
+
+- 数据源是 [holiday-cn](https://github.com/NateScarlet/holiday-cn)：它每天抓取国务院办公厅的放假通知，按年提供 JSON（`days[].isOffDay` 为 `true` 是放假，`false` 是调休上班），并带公告链接。
+- 插件内置 2024–2027 年的快照（`pricing/cn_holidays.json`）；后台每天同步当年与次年，写入插件数据目录的 `cn_holidays/<年>.json`，同步文件优先于内置快照。国务院尚未发布次年安排时记为「未发布」，不会清掉已有数据；网络失败时继续用上一版。
+- 自动表只提供日期清单：旧峰谷规则用「法定节假日 + 调休上班日」，DeepSeek 等带 `exclude_cn_public_holidays` 的官方规则只用法定节假日、仍按周一至周五判断——**周末即使是调休补班日，DeepSeek 也按谷时**。
+- `peak_holidays` / `peak_workdays` 是手工叠加项：填了就会叠加在自动表上（临时调整用）。自动表可在配置里用 `cn_holidays_enabled` 关闭，用 `cn_holidays_url_template` 换成自己的镜像。
+- 查看与手动同步：`/模型价格 节假日`、`/模型价格 节假日 同步`；`/模型价格 同步` 也会顺带同步节假日表。
 
 ---
 
@@ -233,7 +245,7 @@ kimi-k3                 7 次      ¥1.27  命中 72.8%  官方价
 
 ### 方式一：上传 `.zip` 安装包（推荐）
 
-在 AstrBot 面板进入 **「插件 → 安装插件 → 上传文件」**，选择打包好的 `astrbot_plugin_ctx_view-v1.5.2.zip` 上传即可；面板会自动识别顶层目录并加载。
+在 AstrBot 面板进入 **「插件 → 安装插件 → 上传文件」**，选择打包好的 `astrbot_plugin_ctx_view-v1.5.3.zip` 上传即可；面板会自动识别顶层目录并加载。
 
 ### 方式二：Git 克隆 / 手动拷贝
 
@@ -282,8 +294,11 @@ git clone https://github.com/kkbeee/astrbot_plugin_ctx_view.git
 | `offpeak_enabled` | `true` | 是否套用旧的全局峰谷折扣 |
 | `peak_windows` | `[["09:00","12:00"],["14:00","18:00"]]` | 峰时窗口（东八区，支持 JSON 二维数组或 `09:00-12:00,14:00-18:00`） |
 | `peak_weekdays` | `1-5` | 按工作日计价的星期（`1`=周一 … `7`=周日） |
-| `peak_holidays` | `2027-01-01,2027-01-02,2027-01-03` | 法定节假日（全天谷时），逗号分隔 `YYYY-MM-DD`；模型账本里 DeepSeek 的官方峰谷规则也用它排除节假日，请按国务院公告手动维护 |
-| `peak_workdays` | 空 | 调休上班日（按工作日计价），逗号分隔 `YYYY-MM-DD` |
+| `peak_holidays` | 空 | 手工补充的法定节假日（全天谷时），逗号分隔 `YYYY-MM-DD`；自动节假日表已覆盖 2024 年起的放假安排，这里填的日期会叠加（临时调整用）；DeepSeek 的官方峰谷规则也会排除这些日期 |
+| `peak_workdays` | 空 | 手工补充的调休上班日（按工作日计价），逗号分隔 `YYYY-MM-DD`；只影响旧的全局峰谷规则，DeepSeek 官方规则周末一律谷时 |
+| `cn_holidays_enabled` | `true` | 自动使用中国法定节假日表（内置快照 + 每日同步） |
+| `cn_holidays_sync_enabled` | `true` | 每天从 holiday-cn 同步当年与次年的放假安排 |
+| `cn_holidays_url_template` | 空 | 自定义按年 JSON 地址模板（`{year}` 占位）；留空用 holiday-cn 的两个镜像 |
 | `offpeak_discount` | `0.5` | 谷时折扣系数（`0.5` 即五折） |
 | `stats_days` | `14` | 统计页、模型账本默认天数与 `/上下文统计` 默认展示天数（1–90） |
 | `recent_count` | `3` | 聊天命令里显示最近几次请求 |
@@ -315,6 +330,8 @@ astrbot_plugin_ctx_view/
 │   ├── sync.py            # 抓取 → 解析 → 校验 → 比对 → 候选/发布
 │   ├── sources.json       # 官方来源注册表（4 个启用 + 7 个待适配）
 │   ├── builtin_catalog.json  # 内置价格快照（2026-12-27，4 厂商 16 模型）
+│   ├── cn_holidays.py     # 中国法定节假日表：解析 / 存储 / 同步 holiday-cn
+│   ├── cn_holidays.json   # 内置放假安排快照（2024–2027）
 │   └── adapters/
 │       ├── base.py            # 适配器基类与 ParsedPrice / build_entry
 │       ├── html_tables.py     # 标准库 HTML 表格 / 可见文本提取
@@ -325,7 +342,7 @@ astrbot_plugin_ctx_view/
 │       ├── generic_table.py   # 通用 HTML 表格（待启用来源）
 │       └── structured_json.py # 官方 JSON（带字段映射）
 ├── tests/
-│   ├── test_model_ledger.py   # 42 个离线测试（unittest / pytest 均可跑）
+│   ├── test_model_ledger.py   # 48 个离线测试（unittest / pytest 均可跑）
 │   └── fixtures/              # 2026-12-27 抓取的官方页面样本（DeepSeek/Kimi/智谱/Google）
 └── views/
     └── context/             # 大肥鱼账本页面（含页内模型账本选项卡）
@@ -400,6 +417,7 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 - 4 个适配器的解析结果（峰谷、缓存写入、别名、DeepSeek 模型版本派生别名、Google 促销价生效时间、智谱 Markdown 表格）；
 - 同步：首次发布、内容不变不发布、调价进候选、自动填充开关、阈值、来源失败回退、抓取卡住时的硬超时、模型下线标记、手工价不被覆盖、版本回滚；
 - 计价：官方精确/别名匹配、峰谷与原价口径、节假日、第三方参考价、未知渠道待确认、默认价显式开关、下次调价生效、空模型名；
+- 节假日表：内置快照与 2027 年国务院公告一致、放假/调休拆分（`isOffDay`）、同步文件覆盖内置、镜像回退与次年未发布、旧峰谷规则用调休上班日、DeepSeek 元旦谷时且周末补班仍谷时；
 - 聚合：模型+渠道分组、未计价不计入总费用、覆盖率、趋势、明细分页、补价队列、CSV。
 
 ---
@@ -410,7 +428,7 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 - 只统计写入了请求表的记录；未写入 token 的异常中断请求仅计入失败次数。
 - 统计页与命令行均以只读模式访问 SQLite，不修改或写入 AstrBot 数据库。
 - 官方价格同步只覆盖 `sources.json` 中启用的 4 个来源；其余厂商待补专用适配器后启用。新模型如果不在内置快照里，要等到下一次同步或手工填价后才有价格。
-- 峰谷规则以官方页面为准；中国法定节假日与调休需要手动维护 `peak_holidays` / `peak_workdays`。带「X 起生效」的促销价按 UTC 零点切换，官方若按当地时间零点切换会有小时级误差。
+- 峰谷规则以官方页面为准；中国法定节假日表自动维护（自动表尚未发布的年份退回内置快照，仍缺的日期按星期判断，要精确可手工往 `peak_holidays` 里补）。带「X 起生效」的促销价按 UTC 零点切换，官方若按当地时间零点切换会有小时级误差。
 - 内置快照是 2026-12-27 的抓取结果，价格会变；请保持 `official_price_sync_enabled=true`，并在面板「价格中心」确认调价。
 - 部分网络环境无法直连 `ai.google.dev` 时，Google 价格来源会连续超时并在 3 次失败后暂停自动同步，Gemini 行显示「可能过期」；内置迁移别名仍会叠加在有效目录上（如 `gemini-4-argon` → `gemini-4-carbon`），恢复网络后在价格中心点「立即同步」即可刷新价格。
 - AstrBot 请求表没有缓存写入、推理输出、按次计费等字段，这些计费项只进价格目录、不计入第一版费用；面板会显示但不参与计算。
@@ -423,6 +441,11 @@ python -m pytest tests          # 或 python -m unittest discover -s tests
 
 ## 更新日志
 
+- **v1.5.3**
+  - 峰谷计价自动维护中国法定节假日表：内置 2024–2027 年国务院放假安排快照（`pricing/cn_holidays.json`），后台每天从 holiday-cn 同步当年与次年（失败继续用内置快照，次年未发布时记为未发布）。
+  - DeepSeek 等官方峰谷规则自动排除法定节假日；周末（包括调休补班日）一律谷时，不再受 `peak_workdays` 影响（`peak_workdays` 只用于旧的全局峰谷规则）。
+  - 新增 `/模型价格 节假日`、`/模型价格 节假日 同步`，`/模型价格 同步` 会顺带同步节假日表；新增配置 `cn_holidays_enabled`、`cn_holidays_sync_enabled`、`cn_holidays_url_template`。
+  - 离线测试 48 个（新增节假日表解析、同步回退、内置快照与 DeepSeek 峰谷回归测试）。
 - **v1.5.2**
   - 修复聚合渠道模型名未计价：DeepSeek 适配器从官方页 `MODEL VERSION` 行派生 `deepseek-v4.1-flash` 别名（映射到 `deepseek-flash`），内置目录也补入该别名；`gemini-4-argon` 作为 `gemini-4-carbon` 的弃用迁移别名加入内置目录。
   - 有效目录会叠加内置目录已有的别名，本地目录尚未同步到新模型或解析器未输出的别名也能匹配；补充对应的 Schema、适配器与计价回归测试，离线测试 42 个。

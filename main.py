@@ -28,6 +28,10 @@ AstrBot 4.30 把会话改成事件溯源存储（conversations_v3 + conversation
         - 新面板「模型账本」：模型对比、费用趋势、单模型下钻、价格中心；
         - 新命令：/模型账本、/模型价格、/模型未计价、/模型识别。
         - 旧的 /上下文、/上下文统计 与「大肥鱼账本」页保持原样（历史口径），方便对账。
+1.5.3 峰谷计价的法定节假日表自动维护：内置 2024–2027 年国务院放假安排快照，
+        后台每日从 holiday-cn（抓国务院公告）同步当年与次年，失败时回退内置快照；
+        调休上班日只归旧峰谷规则，DeepSeek 官方口径仍按周一至周五（不含法定节假日），
+        手工 peak_holidays / peak_workdays 仍会叠加覆盖。
 网页统计页与会话页均可在官方口径 / 原价口径之间即时切换。
 """
 
@@ -46,6 +50,7 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 try:  # 同目录的核心逻辑（插件以包的方式加载）
     from . import ctx_core, ctx_stats, model_registry, model_stats, price_book
     from .pricing import catalog as pricing_catalog
+    from .pricing import cn_holidays
     from .pricing import matcher as pricing_matcher
     from .pricing import schema as pricing_schema
     from .pricing import sync as pricing_sync
@@ -56,12 +61,13 @@ except ImportError:  # pragma: no cover - 兜底，兼容个别加载方式
     import model_stats  # type: ignore[no-redef]
     import price_book  # type: ignore[no-redef]
     from pricing import catalog as pricing_catalog  # type: ignore[no-redef]
+    from pricing import cn_holidays  # type: ignore[no-redef]
     from pricing import matcher as pricing_matcher  # type: ignore[no-redef]
     from pricing import schema as pricing_schema  # type: ignore[no-redef]
     from pricing import sync as pricing_sync  # type: ignore[no-redef]
 
 PLUGIN_NAME = "astrbot_plugin_ctx_view"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.5.3"
 
 _CURRENCY_SYMBOL = {"CNY": "¥", "USD": "$", "EUR": "€", "JPY": "JP¥", "HKD": "HK$", "GBP": "£"}
 _PRICE_STATUS_LABEL = {
@@ -145,6 +151,10 @@ class CtxViewPlugin(Star):
         except Exception:  # noqa: BLE001 - 老版本没有 Web API 时不影响聊天命令
             logger.exception("[ctx_view] 注册网页视图接口失败，网页视图将不可用")
         self._setup_model_ledger()
+        try:
+            self._ensure_holiday_scheduler()
+        except Exception:  # noqa: BLE001 - 后台任务起不来也不能影响加载
+            logger.debug("[ctx_view] 节假日表同步未能在加载时启动", exc_info=True)
 
     # ------------------------------------------------------------------ 配置
     def _cfg(self, key: str, default):
@@ -210,13 +220,45 @@ class CtxViewPlugin(Star):
             logger.warning("[ctx_view] model_prices 解析失败，按默认单价计算")
         return book
 
+    def _holiday_store(self):
+        store = getattr(self, "_cn_holiday_store", None)
+        if store is None:
+            store = cn_holidays.HolidayStore(self._data_dir())
+            self._cn_holiday_store = store
+        return store
+
+    def _cn_auto_calendar(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """内置快照 + 同步文件（自动节假日表）；同步成功后清缓存。"""
+        cache = getattr(self, "_cn_holiday_cache", None)
+        if cache is None:
+            data = self._holiday_store().load()
+            cache = (
+                tuple(sorted({day for entry in data.values() for day in entry.get("holidays") or []})),
+                tuple(sorted({day for entry in data.values() for day in entry.get("workdays") or []})),
+            )
+            self._cn_holiday_cache = cache
+        return cache
+
+    def _holiday_lists(self) -> tuple[list[str], list[str]]:
+        """峰谷计价用的（节假日，调休上班日）：自动表 + 手工配置。"""
+        manual_holidays = self._config_list("peak_holidays")
+        manual_workdays = self._config_list("peak_workdays")
+        if not self._cfg_bool("cn_holidays_enabled", True):
+            return manual_holidays, manual_workdays
+        auto_holidays, auto_workdays = self._cn_auto_calendar()
+        return (
+            sorted(set(manual_holidays) | set(auto_holidays)),
+            sorted(set(manual_workdays) | set(auto_workdays)),
+        )
+
     def _offpeak(self) -> ctx_stats.OffPeak:
+        holidays, workdays = self._holiday_lists()
         return ctx_stats.build_offpeak(
             enabled=bool(self._cfg("offpeak_enabled", True)),
             windows=self._cfg_str("peak_windows", ""),
             weekdays=self._cfg_str("peak_weekdays", ""),
-            holidays=self._cfg_str("peak_holidays", ""),
-            workdays=self._cfg_str("peak_workdays", ""),
+            holidays=",".join(holidays),
+            workdays=",".join(workdays),
             discount=self._cfg_float("offpeak_discount", 0.5),
         )
 
@@ -333,6 +375,7 @@ class CtxViewPlugin(Star):
     # ------------------------------------------------------------------ 网页视图
     async def page_overview(self):
         """网页视图数据：全局概览 + 会话列表 + 选中会话的最近请求明细。"""
+        self._ensure_holiday_scheduler()
         db_path = self._resolve_db()
         if not db_path:
             return error_response(
@@ -381,6 +424,7 @@ class CtxViewPlugin(Star):
 
     async def page_stats(self):
         """统计视图数据：按天/自定义日期范围趋势、模型/渠道/来源/小时拆分、失败请求。"""
+        self._ensure_holiday_scheduler()
         db_path = self._resolve_db()
         if not db_path:
             return error_response(
@@ -462,14 +506,21 @@ class CtxViewPlugin(Star):
         yield event.plain_result(text)
         event.stop_event()
 
-    @filter.command("模型价格", alias={"model_price", "modelprice"}, desc="看官方价格目录状态，或 同步/待确认")
+    @filter.command("模型价格", alias={"model_price", "modelprice"}, desc="看官方价格目录状态，或 同步/待确认/节假日")
     async def cmd_model_price(self, event: AstrMessageEvent):
-        """/模型价格 [同步|待确认]"""
+        """/模型价格 [同步|待确认|节假日]"""
         await self._ensure_ledger_scheduler()
         args = self._cmd_args(event, "模型价格")
-        if args.startswith("同步"):
+        if args.startswith("节假日"):
+            if "同步" in args or "更新" in args:
+                self._track_task(asyncio.create_task(self._run_holiday_sync()))
+                text = "已开始同步中国法定节假日表（国务院公告口径），完成后可再发 /模型价格 节假日 查看。"
+            else:
+                text = self._render_holiday_status()
+        elif args.startswith("同步"):
             self._track_task(asyncio.create_task(self._run_ledger_sync(manual=True)))
-            text = "已开始检查官方价格，完成后可在「模型账本 → 价格中心」查看结果。"
+            self._track_task(asyncio.create_task(self._run_holiday_sync()))
+            text = "已开始检查官方价格与节假日表，完成后可在「模型账本 → 价格中心」或 /模型价格 查看结果。"
         elif args.startswith("待确认"):
             text = self._render_candidates(self._store().candidates())
         else:
@@ -603,14 +654,15 @@ class CtxViewPlugin(Star):
 
     def _ledger_book(self) -> price_book.PriceBook:
         store = self._store()
+        # 调休上班日不传给官方规则：DeepSeek 周末（含补班）一律按谷价。
+        holidays, _ = self._holiday_lists()
         return price_book.PriceBook(
             store.entries(),
             manual_items=self._manual_items(store),
             default_prices=self._legacy_default_prices(),
             allow_default=self._cfg_bool("allow_default_price_for_unknown", False),
             legacy_factor=self._offpeak().factor,
-            holidays=self._config_list("peak_holidays"),
-            workdays=self._config_list("peak_workdays"),
+            holidays=holidays,
             display_currency=self._cfg_str("display_currency", "CNY") or "CNY",
             usd_cny_rate=self._cfg_optional_float("usd_cny_rate"),
             require_official_channel=not self._cfg_bool(
@@ -669,6 +721,7 @@ class CtxViewPlugin(Star):
 
     # ------------------------------------------------------------------ 后台同步
     async def _ensure_ledger_scheduler(self) -> None:
+        self._ensure_holiday_scheduler()
         if getattr(self, "_ledger_sync_lock", None) is None:
             self._ledger_sync_lock = asyncio.Lock()
         task = getattr(self, "_ledger_task", None)
@@ -698,6 +751,61 @@ class CtxViewPlugin(Star):
             raise
         except Exception:  # noqa: BLE001
             logger.exception("[ctx_view] 官方价格同步循环异常退出")
+
+    def _ensure_holiday_scheduler(self) -> None:
+        """启动节假日表同步循环；没有运行中的事件循环时等下一次调用。"""
+        if not self._cfg_bool("cn_holidays_sync_enabled", True):
+            return
+        task = getattr(self, "_holiday_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._holiday_task = loop.create_task(self._holiday_sync_loop())
+
+    async def _holiday_sync_loop(self) -> None:
+        try:
+            await asyncio.sleep(15)
+            while True:
+                if self._cfg_bool("cn_holidays_enabled", True):
+                    await self._run_holiday_sync()
+                await asyncio.sleep(24 * 3600)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("[ctx_view] 节假日表同步循环异常退出")
+
+    async def _run_holiday_sync(self) -> dict:
+        lock = getattr(self, "_holiday_lock", None)
+        if lock is None:
+            lock = self._holiday_lock = asyncio.Lock()
+        if lock.locked():
+            return {"ok": False, "running": True}
+        async with lock:
+            try:
+                summary = await asyncio.to_thread(self._sync_holidays_blocking)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("[ctx_view] 节假日表同步失败")
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            logger.info(
+                "[ctx_view] 节假日表同步完成：%s",
+                json.dumps(summary.get("years"), ensure_ascii=False),
+            )
+            return summary
+
+    def _sync_holidays_blocking(self) -> dict:
+        today = datetime.now()
+        summary = cn_holidays.sync(
+            self._holiday_store(),
+            [today.year, today.year + 1],
+            timeout=max(3, self._cfg_int("official_price_sync_timeout_seconds", 15)),
+            retries=max(0, self._cfg_int("price_sync_retries", 2)),
+            template=self._cfg_str("cn_holidays_url_template", ""),
+        )
+        self._cn_holiday_cache = None
+        return summary
 
     async def _run_ledger_sync(
         self, manual: bool = False, only: list[str] | None = None
@@ -1183,6 +1291,37 @@ class CtxViewPlugin(Star):
         lines.append(f"价格来源：{row.get('source_url') or '—'}")
         return "\n".join(lines)
 
+    def _render_holiday_status(self) -> str:
+        store = self._holiday_store()
+        data = store.load()
+        status = store.status()
+        synced = set(store.synced_years())
+        lines = ["【中国法定节假日表】"]
+        enabled = self._cfg_bool("cn_holidays_enabled", True)
+        lines.append(f"自动表：{'已启用' if enabled else '已关闭'}（holiday-cn，每日抓取国务院公告）")
+        for year in sorted(data):
+            entry = data[year]
+            source = "已同步" if year in synced else "内置"
+            lines.append(
+                f"  {year} · 放假 {len(entry.get('holidays') or [])} 天 · "
+                f"调休上班 {len(entry.get('workdays') or [])} 天 · {source}"
+            )
+        if not data:
+            lines.append("  暂无数据")
+        lines.append(f"最近同步：{status.get('last_run_at') or '还没同步过'}")
+        for year, item in sorted((status.get("years") or {}).items()):
+            if item.get("status") == "unpublished":
+                lines.append(f"  {year}：国务院还没发布这一年的安排")
+            elif item.get("status") == "failed":
+                first = (item.get("errors") or ["未知错误"])[0]
+                lines.append(f"  {year} 同步失败：{str(first)[:120]}")
+        lines.append(
+            f"手工覆盖：peak_holidays {len(self._config_list('peak_holidays'))} 条 · "
+            f"peak_workdays {len(self._config_list('peak_workdays'))} 条"
+        )
+        lines.append("用法：/模型价格 节假日 · /模型价格 节假日 同步")
+        return "\n".join(lines)
+
     def _render_price_status(self) -> str:
         store = self._store()
         meta = store.status_summary()
@@ -1285,10 +1424,13 @@ class CtxViewPlugin(Star):
 
     # ------------------------------------------------------------------ 清理
     async def terminate(self):
-        """插件卸载/重载时取消后台价格同步任务。"""
+        """插件卸载/重载时取消后台价格与节假日同步任务。"""
         task = getattr(self, "_ledger_task", None)
         if task is not None and not task.done():
             task.cancel()
+        holiday_task = getattr(self, "_holiday_task", None)
+        if holiday_task is not None and not holiday_task.done():
+            holiday_task.cancel()
         for pending in list(getattr(self, "_ledger_tasks", set()) or set()):
             if not pending.done():
                 pending.cancel()

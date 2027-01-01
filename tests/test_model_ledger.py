@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 from model_registry import ChannelResolver  # noqa: E402
 from model_stats import Ledger, compare_csv, detail_csv  # noqa: E402
 from price_book import PriceBook, legacy_manual_items  # noqa: E402
-from pricing import schema  # noqa: E402
+from pricing import cn_holidays, schema  # noqa: E402
 from pricing.adapters import get_adapter  # noqa: E402
 from pricing.catalog import CatalogStore, load_sources  # noqa: E402
 from pricing.sync import diff_entries, max_change_ratio, merge_entry, run_sync  # noqa: E402
@@ -395,6 +395,110 @@ class SyncTests(unittest.TestCase):
         merged = merge_entry(old, {"provider": "google", "model": "gemini-3.8-flash", "currency": "USD",
                                    "prices": {"input_miss": {"standard": 0.75}, "output": {"standard": 3.75}}})
         self.assertEqual(merged["next_prices"], old["next_prices"])
+
+
+class ChinaHolidayTests(unittest.TestCase):
+    """中国法定节假日表、同步与峰谷规则。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cn-holiday-")
+        self.store = make_store()
+        self.config = write_config(self.tmp)
+
+    def test_builtin_snapshot_covers_2027_notice(self):
+        data = cn_holidays.load_builtin()
+        self.assertIn(2024, data)
+        self.assertIn(2027, data)
+        entry = data[2027]
+        self.assertTrue(any("gov.cn" in url for url in entry["papers"]))
+        for day in ("2027-01-01", "2027-02-05", "2027-10-01"):
+            self.assertIn(day, entry["holidays"])
+        for day in ("2027-01-31", "2027-05-08", "2027-10-09"):
+            self.assertIn(day, entry["workdays"])
+
+    def test_parse_year_splits_holidays_and_makeup_workdays(self):
+        payload = {
+            "year": 2027,
+            "papers": ["https://www.gov.cn/example"],
+            "days": [
+                {"name": "元旦", "date": "2027-01-01", "isOffDay": True},
+                {"name": "补班", "date": "2027-01-31", "isOffDay": False},
+                {"name": "脏数据", "date": "2027-13-40", "isOffDay": True},
+            ],
+        }
+        entry = cn_holidays.parse_year(payload, 2027)
+        self.assertEqual(entry["holidays"], ["2027-01-01"])
+        self.assertEqual(entry["workdays"], ["2027-01-31"])
+
+    def test_synced_year_overrides_builtin_but_keeps_other_years(self):
+        store = cn_holidays.HolidayStore(self.tmp)
+        payload = {
+            "year": 2027,
+            "papers": [],
+            "days": [{"name": "测试", "date": "2027-03-01", "isOffDay": True}],
+        }
+        entry = cn_holidays.parse_year(payload, 2027)
+        self.assertTrue(store.save(entry))
+        self.assertFalse(store.save(entry))
+        merged = store.load()
+        self.assertEqual(merged[2027]["holidays"], ["2027-03-01"])
+        self.assertIn(2026, merged)
+        self.assertEqual(store.synced_years(), [2027])
+
+    def test_sync_falls_back_to_second_mirror_and_marks_unpublished_years(self):
+        store = cn_holidays.HolidayStore(self.tmp)
+        payload = {
+            "year": 2027,
+            "papers": ["p"],
+            "days": [{"name": "测试", "date": "2027-03-01", "isOffDay": True}],
+        }
+        calls = []
+
+        def fetcher(url, *, timeout, retries, cache_dir=None):
+            calls.append(url)
+            if "/2028.json" in url:
+                # holiday-cn 对尚未公布的年份会放一个 days 为空的占位文件
+                return json.dumps({"year": 2028, "papers": [], "days": []}), {"status": 200}
+            if "/2029.json" in url:
+                raise cn_holidays.YearNotPublished("HTTP 404")
+            if url.startswith("https://raw.githubusercontent.com/"):
+                raise RuntimeError("network down")
+            return json.dumps(payload, ensure_ascii=False), {"status": 200}
+
+        summary = cn_holidays.sync(store, [2027, 2028, 2029], fetcher=fetcher)
+        self.assertEqual(summary["years"]["2027"]["status"], "ok")
+        self.assertEqual(summary["years"]["2028"]["status"], "unpublished")
+        self.assertEqual(summary["years"]["2029"]["status"], "unpublished")
+        self.assertTrue(summary["ok"])
+        self.assertEqual(sum(1 for url in calls if url.endswith("/2027.json")), 2)
+        self.assertEqual(store.load()[2027]["holidays"], ["2027-03-01"])
+        self.assertEqual(store.status()["years"]["2028"]["status"], "unpublished")
+
+    def test_deepseek_holiday_is_offpeak_and_makeup_weekend_stays_offpeak(self):
+        entry = cn_holidays.load_builtin()[2027]
+        book = make_book(self.store, self.config, holidays=entry["holidays"])
+        resolved = book.resolve("deepseek-flash", "deepseek/deepseek-flash")
+        holiday = book.cost(resolved, 1000, 9000, 500, datetime(2027, 1, 1, 10, 0), "official")
+        self.assertAlmostEqual(holiday, deepseek_cost(1000, 9000, 500, peak=False), places=9)
+        weekday = book.cost(resolved, 1000, 9000, 500, datetime(2027, 1, 4, 10, 0), "official")
+        self.assertAlmostEqual(weekday, deepseek_cost(1000, 9000, 500, peak=True), places=9)
+        # 2027-01-31 是周日（春节前调休上班日）：DeepSeek 周末仍按谷价
+        makeup = book.cost(resolved, 1000, 9000, 500, datetime(2027, 1, 31, 10, 0), "official")
+        self.assertAlmostEqual(makeup, deepseek_cost(1000, 9000, 500, peak=False), places=9)
+
+    def test_legacy_rule_uses_calendar_dates(self):
+        from ctx_stats import build_offpeak
+
+        entry = cn_holidays.load_builtin()[2027]
+        off = build_offpeak(
+            enabled=True,
+            windows="09:00-12:00,14:00-18:00",
+            weekdays="1-5",
+            holidays=",".join(entry["holidays"]),
+            workdays=",".join(entry["workdays"]),
+        )
+        self.assertFalse(off.is_peak(datetime(2027, 1, 1, 10, 0)))
+        self.assertTrue(off.is_peak(datetime(2027, 1, 31, 10, 0)))
 
 
 class PriceBookTests(unittest.TestCase):
